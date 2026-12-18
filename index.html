@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Tidewright</title>
+<title>Tidewright 2.0 — The Living Ocean</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <style>
   /* Layout: one full-bleed WebGL canvas; all UI is a DOM overlay inside #tw-ui (owned by 71-ui.js). */
@@ -39,7 +39,6 @@
     -webkit-user-select: none;
     user-select: none;
     -webkit-touch-callout: none;
-    touch-action: none;
   }
 
   [hidden] {
@@ -153,6 +152,13 @@
     let q;
     try { q = new URLSearchParams(location.search); } catch (e) { q = new URLSearchParams(''); }
     TW.q = q;
+    // Optional look-development views. Numeric modes are shared by ocean, FX and post.
+    TW.waterDebug = { modes: Object.freeze({
+      geometry: 1, unmasked: 2, crest: 3, normals: 4, injection: 5, foam: 6, coordinates: 7,
+      velocity: 8, absorption: 9, translucency: 10, specular: 11, spray: 12, depth: 13,
+      refraction: 14, underwater: 15, painterly: 16, faces: 17
+    }), mode: 0 };
+    TW.waterDebug.mode = TW.waterDebug.modes[q.get('waterdebug')] || 0;
     TW.qf = (k, d) => (q.has(k) && isFinite(parseFloat(q.get(k))) ? parseFloat(q.get(k)) : d);
     TW.qs = (k, d) => (q.has(k) ? q.get(k) : d);
 
@@ -598,6 +604,167 @@ vec4  twTexNoise(vec2 uv){ return texture(uNoiseTex, uv); }
 `;
   })();
 
+  // ===== 09-tsunami.js =====
+  // Long-wave field shared by the simulation and renderer. The director owns its state.
+  (function () {
+    'use strict';
+    const TW = window.TW;
+    const MAX = 4;
+    const smooth = TW.smoothstep, clamp = TW.clamp;
+    const tiers = [
+      { name: 'Moderate', min: 10, max: 20 },
+      { name: 'Severe', min: 20, max: 40 },
+      { name: 'Extreme', min: 40, max: 60 },
+      { name: 'Mega Tsunami', min: 60, max: 100 },
+      { name: 'Apocalypse', min: 100, max: 150 },
+    ];
+    const stages = ['Calm', 'Warning', 'Drawback', 'Formation', 'Approach', 'Impact', 'Aftermath', 'Recovery'];
+    const initialMode = TW.qs('mode', '') === 'tsunami' ? (TW.qf('sandbox', 0) === 1 ? 'sandbox' : 'tsunami') : 'classic';
+    const settings = {
+      height: clamp(TW.qf('waveheight', 50), 10, 150), speed: 29, direction: 150, width: 680, waves: 3,
+      storm: 0.78, rain: 0.55, hour: 0, slow: 1, cinematic: TW.qf('cinematic', 0) === 1,
+      breaking: 1, foam: 1, spray: 1, clarity: 0.52, lighting: 2, camera: 'chase', look: 'painterly',
+      shake: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1,
+    };
+    const create = () => ({
+      mode: initialMode, stage: 0, count: 0, elapsed: 0, stamp: 0, survived: 0,
+      danger: 0, proximity: 0, lens: 0, submerged: 0, waterDepth: 0, waterView: 'above', flood: 0, load: 0, next: null,
+      packets: Array.from({ length: MAX }, () => ({})),
+      data: new Float32Array(MAX * 12),
+    });
+    const makeSample = () => ({ y: 0, gx: 0, gz: 0, vx: 0, vz: 0, rise: 0, crest: 0, foam: 0, shoal: 0, face: 0 });
+    const scratch = makeSample();
+    const tier = (height) => tiers.find((level, i) => i === tiers.length - 1 || height < level.max);
+
+    // A curved finite frontage with two wavelengths of deterministic irregularity along the crest.
+    function bend(a, seed) {
+      return 0.46 * a * a + 0.15 * Math.sin(8 * a + seed) + 0.055 * Math.sin(19 * a - 2 * seed);
+    }
+    function distance(p, x, z) {
+      const a = (p.dz * x - p.dx * z - p.cross) / p.span;
+      return p.dx * x + p.dz * z - p.front - p.width * bend(a, p.seed);
+    }
+
+    function sample(x, z, out = scratch, time = TW.state.time, terrain) {
+      out.y = out.gx = out.gz = out.vx = out.vz = out.rise = out.crest = out.foam = out.shoal = out.face = 0;
+      const event = TW.state.tsunami;
+      if (!event.count) return out;
+      const data = event.data, n = MAX * 4;
+      let shore = -1;
+      for (let i = 0; i < event.count; i++) {
+        const k = 4 * i;
+        const height = data[n + k + 2];
+        if (height <= 0.001) continue;
+        const dx = data[k], dz = data[k + 1], width = data[k + 3], span = data[n + k + 1];
+        const a = (dz * x - dx * z - data[n + k]) / span;
+        if (Math.abs(a) >= 1.45) continue;
+        const seed = data[2 * n + k], speed = data[2 * n + k + 1];
+        const front = data[k + 2] + speed * (time - event.stamp);
+        const coordinate = (dx * x + dz * z - front) / width - bend(a, seed);
+        if (coordinate < -5.2 || coordinate > 4.7) continue;
+        if (shore < 0) {
+          const h = terrain === undefined ? TW.world.waveTerrain(x, z) : terrain;
+          shore = smooth(-42, -2, h) * (1 - smooth(9, 52, h));
+        }
+        const u = coordinate + 0.08 * shore;
+        if (u < -5 || u > 4.7) continue;
+        const cross = 1 - smooth(0.52, 1.45, Math.abs(a));
+        const c = clamp((Math.abs(a) - 0.52) / 0.93, 0, 1);
+        const dc = -6 * c * (1 - c) * Math.sign(a) / 0.93;
+        const phase = 5.3 * a + seed, pulsePhase = 14.1 * a + front * 0.008 - seed * 3;
+        const ridge = 0.91 + 0.080 * Math.cos(phase) + 0.032 * Math.cos(pulsePhase);
+        const dr = -0.424 * Math.sin(phase) - 0.4512 * Math.sin(pulsePhase);
+        const blend = smooth(-0.46, 0.38, u);
+        const f = clamp((u + 0.46) / 0.84, 0, 1);
+        const steep = 3.35 + 0.47 * shore, slope = 0.98 + steep * blend;
+        const envelope = 1 - smooth(3.8, 5, -u);
+        const e = clamp((-u - 3.8) / 1.2, 0, 1);
+        const core = Math.exp(-u * u * slope);
+        const pulse = core * envelope;
+        const dp = core * 5 * e * (1 - e) - pulse * (2 * u * slope + u * u * (steep * 6 / 0.84) * f * (1 - f));
+        const v = u - 2.08, cut = smooth(3.5, 4.7, u);
+        const ce = clamp((u - 3.5) / 1.2, 0, 1), tr = Math.exp(-1.46 * v * v);
+        const draw = data[n + k + 3] * (0.43 + 0.57 * shore);
+        const value = pulse * (1 + 0.27 * shore) - draw * tr * (1 - cut);
+        const derivative = dp * (1 + 0.27 * shore) + draw * tr * (2.92 * v * (1 - cut) + 5 * ce * (1 - ce));
+        const db = 0.92 * a + 1.2 * Math.cos(8 * a + seed) + 1.045 * Math.cos(19 * a - 2 * seed);
+        const along = height * cross * ridge * derivative / width;
+        const lateral = height * ((dc * ridge + cross * dr) * value - cross * ridge * derivative * db) / span;
+        const wave = height * cross * ridge * value;
+        const flow = clamp(wave * speed * 0.0055, -4.5, 16) * (1 + 0.18 * shore);
+        const face = smooth(0.35, 1.25, -along) * TW.saturate(height / 26);
+        const crest = pulse * pulse * pulse * cross * TW.saturate(height / 21);
+        out.y += wave; out.gx += along * dx + lateral * dz; out.gz += along * dz - lateral * dx;
+        out.rise -= speed * along; out.vx += dx * flow; out.vz += dz * flow;
+        out.crest = Math.max(out.crest, crest);
+        out.face = Math.max(out.face, face);
+        out.foam = Math.max(out.foam, face * 0.65 + crest * shore * 0.55);
+        out.shoal = Math.max(out.shoal, shore * pulse * cross);
+      }
+      return out;
+    }
+
+    TW.tsunami = { MAX, tiers, tier, stages, settings, create, sample, makeSample, distance, bend };
+    // Packed rows are vec4-aligned and directly consumed by the CPU sampler above.
+    TW.glsl.tsunami = `
+const int TW_PACKETS = ${MAX};
+float twTsuBend(float a, float seed) {
+  return 0.46*a*a + 0.15*sin(8.0*a + seed) + 0.055*sin(19.0*a - 2.0*seed);
+}
+// Surface carries the direction, signed profile coordinate and presence of
+// the long wave. Its weights fade across packet overlaps and along the ends.
+vec3 twTsunami(vec2 p, float terrain, out vec4 masks, out vec2 current, out vec4 surface) {
+  vec3 wave = vec3(0.0); masks = vec4(0.0); current = vec2(0.0); surface = vec4(0.0);
+  if (uTsunami.x < 0.5) return wave;
+  float shore = smoothstep(-42.0, -2.0, terrain)*(1.0-smoothstep(9.0, 52.0, terrain));
+  float weight = 0.0;
+  for (int i=0; i<TW_PACKETS; ++i) {
+    if (float(i) >= uTsunami.x) break;
+    vec4 A = uTsuA[i], B = uTsuB[i], C = uTsuC[i];
+    if (B.z <= 0.001) continue;
+    vec2 side = vec2(A.y, -A.x);
+    float a = (dot(side, p)-B.x)/B.y;
+    if (abs(a) >= 1.45) continue;
+    float seed = C.x;
+    float u = (dot(A.xy, p)-A.z)/A.w - twTsuBend(a, seed) + 0.08*shore;
+    if (u < -5.0 || u > 4.7) continue;
+    float crossK = 1.0-smoothstep(0.52, 1.45, abs(a));
+    float c = clamp((abs(a)-0.52)/0.93, 0.0, 1.0);
+    float dc = -6.0*c*(1.0-c)*sign(a)/0.93;
+    float phase = 5.3*a + seed, pulsePhase = 14.1*a + A.z*0.008 - seed*3.0;
+    float ridge = 0.91 + 0.080*cos(phase) + 0.032*cos(pulsePhase);
+    float dr = -0.424*sin(phase) - 0.4512*sin(pulsePhase);
+    float steep = 3.35 + 0.47*shore, slope = 0.98 + steep*smoothstep(-0.46, 0.38, u);
+    float f = clamp((u+0.46)/0.84, 0.0, 1.0);
+    float e = clamp((-u-3.8)/1.2, 0.0, 1.0), core = exp(-u*u*slope);
+    float pulse = core*(1.0-smoothstep(3.8, 5.0, -u));
+    float dp = core*5.0*e*(1.0-e)-pulse*(2.0*u*slope+u*u*(steep*6.0/0.84)*f*(1.0-f));
+    float v = u-2.08, cut = smoothstep(3.5, 4.7, u);
+    float ce = clamp((u-3.5)/1.2, 0.0, 1.0), tr = exp(-1.46*v*v);
+    float draw = B.w*(0.43+0.57*shore);
+    float value = pulse*(1.0+0.27*shore)-draw*tr*(1.0-cut);
+    float derivative = dp*(1.0+0.27*shore)+draw*tr*(2.92*v*(1.0-cut)+5.0*ce*(1.0-ce));
+    float db = 0.92*a + 1.2*cos(8.0*a+seed) + 1.045*cos(19.0*a-2.0*seed);
+    float along = B.z*crossK*ridge*derivative/A.w;
+    float lateral = B.z*((dc*ridge+crossK*dr)*value-crossK*ridge*derivative*db)/B.y;
+    float y = B.z*crossK*ridge*value;
+    wave += vec3(y, along*A.xy + lateral*side);
+    float crest = pulse*pulse*pulse*crossK*clamp(B.z/21.0, 0.0, 1.0);
+    float face = smoothstep(0.35, 1.25, -along)*clamp(B.z/26.0, 0.0, 1.0);
+    masks = max(masks, vec4(crest, face*0.65+crest*shore*0.55, shore*pulse*crossK, face));
+    current += A.xy*(clamp(y*C.y*0.0055, -4.5, 16.0)*(1.0+0.18*shore));
+    float present = crossK*clamp(B.z/27.0, 0.0, 1.0);
+    float exposure = present*max(pulse, smoothstep(0.10, 0.47, u)*(1.0-smoothstep(0.62, 1.54, u))*0.62);
+    surface.xyz += vec3(A.xy, u)*exposure;
+    surface.w = max(surface.w, exposure);
+    weight += exposure;
+  }
+  surface.xyz /= max(weight, 1e-5);
+  return wave;
+}
+`;
+  })();
+
   // ===== 10-env.js =====
   // ============================================================================
   // TIDEWRIGHT — 10-env.js
@@ -619,7 +786,9 @@ vec4  twTexNoise(vec2 uv){ return texture(uNoiseTex, uv); }
       time: 0,          // seconds of simulated time (drives all animation; do not use performance.now for visuals)
       dt: 0,            // seconds since previous frame (clamped)
       frame: 0,
+      tsunami: TW.tsunami.create(),
       phase: 'title',   // 'title' | 'sailing' | 'paused' | 'ending' | 'free' (free = sailing on after the ending)
+      photo: null,     // active only while Sandbox is paused for a photograph
       // Boat. heading h: forward = (sin h, 0, cos h). Local axes: +Z bow, +X starboard(right when looking to bow is -X; see contract), +Y up.
       boat: { x: 0, y: 0, z: 0, heading: 0, pitch: 0, roll: 0, vx: 0, vz: 0, speed: 0, rudder: 0, sail: 0.7, boom: 0.5, luff: 0, hull: 1, aground: 0 },
       lantern: { oil: 1, intensity: 1, flicker: 1 },
@@ -664,17 +833,23 @@ vec4  twTexNoise(vec2 uv){ return texture(uNoiseTex, uv); }
       }
     }
     rebuildWaves();
+    env.syncWaves = function () {
+      const S = TW.state;
+      env.seaScale = TW.lerp(0.40, 1.0, TW.saturate(S.storm)) * TW.lerp(1.0, 0.9, TW.saturate(S.dawn));
+      rebuildWaves();
+    };
 
     // Shallow-water attenuation: waves shrink over shoals and in the lee of the land.
     env.waveAtten = function (x, z) {
-      const h = TW.world && TW.world.heightAt ? TW.world.heightAt(x, z) : -200;
+      const W = TW.world;
+      const h = W ? (TW.state.tsunami.mode === 'classic' ? W.heightAt(x, z) : W.waveTerrain(x, z)) : -200;
       const t = TW.saturate((-h - 0.5) / 22.0);
       return 0.16 + 0.84 * t * t * (3 - 2 * t);
     };
 
     // Raw Gerstner displacement of the rest point (x, z). Writes out.x/y/z (offset) and out.nx/ny/nz (unit normal).
     const _o = { x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0 };
-    env.wave = function (x, z, out, t) {
+    function gerstner(x, z, out, t) {
       out = out || _o;
       if (t === undefined) t = TW.state.time;
       const att = env.waveAtten(x, z);
@@ -698,25 +873,45 @@ vec4  twTexNoise(vec2 uv){ return texture(uNoiseTex, uv); }
       const l = Math.hypot(nx, 1 + ny, nz) || 1;
       out.nx = nx / l; out.ny = (1 + ny) / l; out.nz = nz / l;
       return out;
+    }
+    const longWave = TW.tsunami.makeSample();
+    function addLongWave(x, z, out, t) {
+      if (!TW.state.tsunami.count) return;
+      const w = TW.tsunami.sample(x, z, longWave, t);
+      const nx = out.nx - w.gx * out.ny, nz = out.nz - w.gz * out.ny;
+      const inv = 1 / (Math.hypot(nx, out.ny, nz) || 1);
+      out.y += w.y; out.nx = nx * inv; out.ny *= inv; out.nz = nz * inv;
+    }
+    env.wave = function (x, z, out, t = TW.state.time) {
+      out = gerstner(x, z, out, t);
+      addLongWave(x + out.x, z + out.z, out, t);
+      return out;
     };
     // Water surface height (and normal) AT world position (x, z) — inverts the horizontal Gerstner shift (2 iterations).
-    env.seaHeight = function (x, z, out, t) {
+    env.seaHeight = function (x, z, out, t = TW.state.time) {
       out = out || _o;
-      env.wave(x, z, out, t);
+      gerstner(x, z, out, t);
       let px = x - out.x, pz = z - out.z;
-      env.wave(px, pz, out, t);
+      gerstner(px, pz, out, t);
       px = x - out.x; pz = z - out.z;
-      env.wave(px, pz, out, t);
+      gerstner(px, pz, out, t);
+      if (TW.state.tsunami.count) {
+        // An extra inversion step improves the fit underneath the skiff at steep crests.
+        gerstner(x - out.x, z - out.z, out, t);
+        addLongWave(x, z, out, t);
+      }
       return out.y;
     };
 
     // ---------------------------------------------------------------------------
-    // Env uniform block (std140, binding 0). 260 floats.
+    // Env uniform block (std140, binding 0). Append vec4s after the Gerstner rows.
     // ---------------------------------------------------------------------------
     const O = {
       view: 0, proj: 16, viewProj: 32, invViewProj: 48, camPos: 64, screen: 68, moonDir: 72, moonColor: 76, sunDir: 80, sunColor: 84,
       ambient: 88, weather: 92, wind: 96, fogColor: 100, lantern: 104, lanternColor: 108, lightningPos: 112, boat: 116, boatVel: 120, vortex: 124,
-      misc: 128, beacons: 132, beaconCol: 164, waveA: 196, waveB: 228, SIZE: 260
+      misc: 128, beacons: 132, beaconCol: 164, waveA: 196, waveB: 228,
+      tsunami: 260, packets: 264, oceanLook: 264 + TW.tsunami.MAX * 12, oceanVolume: 268 + TW.tsunami.MAX * 12,
+      SIZE: 272 + TW.tsunami.MAX * 12
     };
     const buf = new Float32Array(O.SIZE);
     env.data = buf; env.offsets = O;
@@ -753,13 +948,14 @@ vec4  twTexNoise(vec2 uv){ return texture(uNoiseTex, uv); }
       const storm = TW.saturate(S.storm), dawn = TW.saturate(S.dawn), rain = TW.saturate(S.rain);
 
       // --- sea state ---
-      env.seaScale = TW.lerp(0.40, 1.0, storm) * TW.lerp(1.0, 0.9, dawn);
-      rebuildWaves();
+      env.syncWaves();
 
       // --- camera ---
       const aspect = env.sceneW / Math.max(1, env.sceneH);
       M.lookAt(env.view, cam.pos, cam.target, cam.up);
-      M.perspective(env.proj, (cam.fov * Math.PI) / 180, aspect, cam.near, cam.far);
+      const crossing = S.tsunami.mode !== 'classic' && S.tsunami.waterView !== 'above';
+      const near = crossing ? TW.lerp(0.08,cam.near,TW.smoothstep(0.15,1.4,Math.abs(S.tsunami.waterDepth))) : cam.near;
+      M.perspective(env.proj, (cam.fov * Math.PI) / 180, aspect, near, cam.far);
       M.multiply(env.viewProj, env.proj, env.view);
       M.invert(env.invViewProj, env.viewProj);
 
@@ -770,6 +966,10 @@ vec4  twTexNoise(vec2 uv){ return texture(uNoiseTex, uv); }
       L.moonColor = [0.50 * moonI, 0.66 * moonI, 0.86 * moonI];
       const sunEl = TW.lerp(-0.10, 0.30, TW.smoothstep(0.0, 1.0, dawn));
       L.sunDir = TW.V.norm([0.90, sunEl, -0.40]);
+      if (S.tsunami.mode === 'sandbox' && S.heart.t < 0 && !TW.q.has('dawn')) {
+        const arc = (TW.tsunami.settings.hour - 6) * Math.PI / 12;
+        L.sunDir = TW.V.norm([Math.cos(arc), Math.sin(arc) * 0.94, -0.40]);
+      }
       const sunI = TW.smoothstep(0.05, 0.9, dawn) * 5.2;
       L.sunColor = [1.0 * sunI, TW.lerp(0.42, 0.66, dawn) * sunI, TW.lerp(0.18, 0.40, dawn) * sunI];
       const ambN = [0.050, 0.075, 0.115], ambD = [0.34, 0.33, 0.42];
@@ -777,6 +977,14 @@ vec4  twTexNoise(vec2 uv){ return texture(uNoiseTex, uv); }
       const fogN = mix3([0.030, 0.050, 0.078], [0.042, 0.050, 0.068], storm), fogD = [0.40, 0.27, 0.25], fogD2 = [0.36, 0.40, 0.50];
       L.fogColor = mix3(mix3(fogN, fogD, TW.smoothstep(0.05, 0.6, dawn)), fogD2, TW.smoothstep(0.75, 1.0, dawn) * 0.55);
       L.fogDensity = TW.lerp(0.00050, 0.00125, storm) * TW.lerp(1, 0.6, dawn) + rain * 0.00040 * (1 - dawn);
+      if (S.tsunami.mode === 'sandbox' && S.heart.t < 0 && !TW.q.has('dawn') && dawn > 0) {
+        const noon = TW.smoothstep(0.10,0.84,L.sunDir[1]);
+        const day = TW.smoothstep(0.06,0.75,dawn);
+        L.sunColor = V3scale(mix3([1,0.51,0.27],[0.97,0.96,0.85],noon), sunI*(0.68+0.32*noon));
+        L.ambient = mix3(L.ambient,[0.36,0.47,0.61],noon*day*0.66);
+        L.fogColor = mix3(L.fogColor,[0.32,0.43,0.55],noon*day*0.72);
+        L.fogDensity *= 1-0.28*noon*day*(1-rain);
+      }
 
       // --- lantern world position ---
       TW.boatMatrix(boatMat);
@@ -814,6 +1022,12 @@ vec4  twTexNoise(vec2 uv){ return texture(uNoiseTex, uv); }
         } else { set4(O.beacons + i * 4, 0, -1000, 0, 0); set4(O.beaconCol + i * 4, 0, 0, 0, 0); }
       }
       buf.set(waveA, O.waveA); buf.set(waveB, O.waveB);
+      const ts = S.tsunami;
+      set4(O.tsunami, ts.count, ts.danger, ts.lens, ts.submerged);
+      if (ts.count) buf.set(ts.data, O.packets);
+      const marine = TW.tsunami.settings;
+      set4(O.oceanLook, marine.breaking, marine.foam, marine.spray, marine.clarity);
+      set4(O.oceanVolume, ts.waterDepth, ts.submerged, marine.lighting, ts.flood);
       gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
       gl.bufferSubData(gl.UNIFORM_BUFFER, 0, buf);
       gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, ubo);
@@ -859,6 +1073,12 @@ layout(std140) uniform Env {
   vec4 uBeaconCol[8]; // rgb = light colour, w = beam sweep angle (rad)
   vec4 uWaveA[8];     // xy = direction (xz plane), z = steepness, w = wavelength (m)
   vec4 uWaveB[8];     // x = phase speed (m/s), y = amplitude (m), z = phase offset
+  vec4 uTsunami;      // packet count, danger, lens wetness, underwater blend
+  vec4 uTsuA[${TW.tsunami.MAX}]; // direction xy, crest projection, longitudinal width
+  vec4 uTsuB[${TW.tsunami.MAX}]; // lateral origin, frontage width, amplitude, drawback
+  vec4 uTsuC[${TW.tsunami.MAX}]; // crest seed, phase speed, reserved, reserved
+  vec4 uOceanLook;    // crest intensity, foam persistence, spray intensity, clarity
+  vec4 uOceanVolume;  // signed camera depth, water blend, lighting quality, flood
 };
 #define uTime (uCamPos.w)
 #define uStorm (uWeather.x)
@@ -873,12 +1093,13 @@ vec4 twWorld(vec2 xz){ return textureLod(uWorldMap, twWorldUV(xz), 0.0); }
 
     TW.glsl.waves = `
 #include <env>
+#include <tsunami>
 // Shallow-water attenuation (matches TW.env.waveAtten)
 float twWaveAtten(vec2 p){ float h = twWorld(p).r; float t = clamp((-h-0.5)/22.0, 0.0, 1.0); return 0.16 + 0.84*t*t*(3.0-2.0*t); }
 // Gerstner displacement of rest point p (world xz). Returns offset (xyz); n = unit surface normal.
 // crest = 0..1 "how pinched is the crest here" (use for foam / translucency).
 float twWaveMinL = 0.0;   // caller may set before twWave(): trains shorter than this (m) are dropped, fading in up to 2x
-vec3 twWave(vec2 p, out vec3 n, out float crest){
+vec3 twGerstner(vec2 p, out vec3 n, out float crest){
   float t = uTime; float att = twWaveAtten(p);
   vec3 d = vec3(0.0); vec3 nn = vec3(0.0); float pinch = 0.0;
   for (int i=0;i<8;i++){
@@ -898,6 +1119,17 @@ vec3 twWave(vec2 p, out vec3 n, out float crest){
   d.y += uWind.w;
   crest = clamp(pinch, 0.0, 1.0);
   n = normalize(vec3(nn.x, 1.0+nn.y, nn.z));
+  return d;
+}
+vec3 twWave(vec2 p, out vec3 n, out float crest){
+  vec3 d = twGerstner(p, n, crest);
+  if (uTsunami.x > 0.5) {
+    vec2 at = p+d.xz, current; vec4 masks, surface;
+    vec3 w = twTsunami(at, twWorld(at).r, masks, current, surface);
+    d.y += w.x;
+    n = normalize(vec3(n.x - w.y*n.y, n.y, n.z - w.z*n.y));
+    crest = max(crest, masks.x);
+  }
   return d;
 }
 `;
@@ -920,7 +1152,17 @@ float twFogAmount(vec3 P){
   float hf = exp(-max(P.y, 0.0)*0.010);
   return 1.0 - exp(-d*uFogColor.w*mix(0.30, 1.0, hf));
 }
-vec3 twFog(vec3 col, vec3 P){ return mix(col, twFogColor(normalize(P-uCamPos.xyz)), twFogAmount(P)); }
+vec3 twFog(vec3 col, vec3 P){
+  vec3 air = mix(col, twFogColor(normalize(P-uCamPos.xyz)), twFogAmount(P));
+  if (uOceanVolume.y < 0.002) return air;
+  float path = distance(P,uCamPos.xyz);
+  float extinction = mix(0.17,0.047,uOceanLook.w);
+  vec3 transmit = exp(-path*extinction*vec3(2.65,1.17,0.85));
+  float lamp = uLantern.w/(1.0+dot(P-uLantern.xyz,P-uLantern.xyz)*0.105);
+  vec3 veil = vec3(0.013,0.053,0.065)*(0.62+uDawn*2.0+uFlash*0.46)*exp(-max(uOceanVolume.x,0.0)*0.047);
+  vec3 water = (col + vec3(0.18,0.078,0.024)*lamp)*transmit + veil*(1.0-transmit);
+  return mix(air,water,uOceanVolume.y);
+}
 `;
 
     TW.glsl.light = `
@@ -1239,6 +1481,12 @@ void main(){
   vec4 p = uInvViewProj*vec4(vUV*2.0 - 1.0, 1.0, 1.0);
   vec3 d = normalize(p.xyz/p.w - uCamPos.xyz);
   vec3 c = twSky(d);
+  if (uOceanVolume.y > 0.002) {
+    // Uncovered rays below the sea resolve into water haze. The ocean's
+    // backfaces separately sample the actual sky through Snell's window.
+    vec3 deep = vec3(0.012,0.054,0.069)*(0.68 + 0.33*max(d.y,0.0) + uDawn*0.9);
+    c = mix(c,deep,uOceanVolume.y);
+  }
   // static dither: keeps the dark gradients from banding on 8-bit fallback targets
   c *= 1.0 + (twHash(gl_FragCoord.xy*0.731) - 0.5)*0.035;
   o = vec4(max(c, vec3(0.0)), 1.0);
@@ -1265,6 +1513,63 @@ void main(){
       },
     };
   })();
+
+  // Shared optical model for the long-wave surface and the breaking sheet.
+  window.TW.glsl.surgeMaterial = `
+#include <light>
+#include <sky>
+// Activity travels with a packet, but individual sections along the ridge evolve.
+float twBreakPattern(vec2 p, vec2 dir) {
+  float x = dot(p,vec2(dir.y,-dir.x));
+  float a = sin(x*0.033 + uTime*0.32);
+  float b = sin(x*0.091 - uTime*0.48 + a*1.2);
+  return smoothstep(-0.12,0.76,a*0.66+b*0.34);
+}
+float twWaterGlint(vec3 N,vec3 V,vec3 L,float a) {
+  float nl = max(dot(N,L),0.0), nv = max(dot(N,V),0.0);
+  vec3 H = normalize(L+V+vec3(0.0,1e-5,0.0));
+  float nh = max(dot(N,H),0.0), vh = max(dot(V,H),0.0);
+  float a2 = a*a, k = 0.5*a, d = nh*nh*(a2-1.0)+1.0;
+  float visibility = 0.25/max(0.018,(nl*(1.0-k)+k)*(nv*(1.0-k)+k));
+  return min(0.86,a2/(3.14159*d*d)*visibility*nl*(0.02+0.98*pow(1.0-vh,5.0)));
+}
+float twRidgeLight(vec3 L, vec2 dir, float face) {
+  return 1.0-face*(1.0-smoothstep(-0.58,0.08,dot(L.xz,dir)+L.y*0.65))*0.79;
+}
+vec3 twLiquid(vec3 P, vec3 N, vec3 Ng, vec3 V, vec2 dir, float face, float thickness, float rough, float lampMask,
+              out vec3 absorb, out vec3 transmitted, out vec3 specular) {
+  float nv = clamp(dot(N,V),0.0,1.0);
+  float F = 0.0204+0.9796*pow(1.0-nv,5.0);
+  vec3 R = reflect(-V,N);
+  vec3 reflected = twSkyReflect(normalize(vec3(R.x,max(R.y,0.032),R.z)));
+  reflected /= 1.0+dot(reflected,vec3(0.27,0.55,0.18))*1.75;
+  float horizon = smoothstep(-0.36,0.12,R.y);
+  vec3 deep = vec3(0.009,0.029,0.044);
+  reflected = mix(deep,reflected,horizon*twRidgeLight(R,dir,face)*0.79);
+  vec3 Lf = normalize(uLightningPos.xyz-P+vec3(0.0,1e-5,0.0));
+  vec3 bolt = vec3(0.45,0.62,0.86)*(uFlash/(1.0+uFlash*1.5));
+  vec3 sun = uSunColor.rgb/(1.0+uSunColor.r*0.31);
+  vec3 moon = uMoonColor.rgb;
+  float sunK = twRidgeLight(uSunDir.xyz,dir,face), moonK = twRidgeLight(uMoonDir.xyz,dir,face);
+  vec3 direct = sun*sunK*max(dot(Ng,uSunDir.xyz),0.0)
+              + moon*moonK*max(dot(Ng,uMoonDir.xyz),0.0)
+              + bolt*(0.10+0.90*max(dot(Ng,Lf),0.0));
+  vec3 light = uAmbient.rgb*0.60+direct*0.68;
+  vec3 scatter = mix(deep,vec3(0.035,0.135,0.149),0.27+0.44*abs(Ng.y))*light;
+  absorb = exp(-vec3(0.88,0.23,0.43)*thickness*mix(1.32,0.73,uOceanLook.w)/max(0.42,nv));
+  vec3 through = sun*pow(max(dot(-V,uSunDir.xyz),0.0),3.0)*(0.15+0.85*max(dot(-Ng,uSunDir.xyz),0.0))
+      + moon*pow(max(dot(-V,uMoonDir.xyz),0.0),3.0)*(0.15+0.85*max(dot(-Ng,uMoonDir.xyz),0.0))
+      + bolt*pow(max(dot(-V,Lf),0.0),4.0)*max(dot(-Ng,Lf),0.0);
+  transmitted = through*absorb*vec3(0.073,0.215,0.155)*(1.0-F);
+  specular = moon*moonK*twWaterGlint(N,V,uMoonDir.xyz,rough)*0.45
+      + sun*sunK*twWaterGlint(N,V,uSunDir.xyz,rough)*0.34
+      + bolt*twWaterGlint(N,V,Lf,rough*1.25)*0.38;
+  vec3 lamp = uLantern.xyz-P;
+  float d2 = dot(lamp,lamp);
+  specular += uLanternColor.rgb*(uLantern.w*lampMask)*twWaterGlint(N,V,lamp*inversesqrt(max(d2,0.001)),rough)*exp(-d2/42.0);
+  return scatter*(1.0-F)*(1.0-absorb*0.50) + reflected*F + transmitted + specular;
+}
+`;
 
   // ===== 21-ocean.js =====
   // ============================================================================
@@ -1296,7 +1601,8 @@ void main(){
     const BAKE = 512;          // baked texture size
     const SLOPE_S = 24.0;      // slope range stored in the baked chop textures
 
-    let prog = null, mesh = null, cell0 = 0.5, lodK = 0, holeK = 1 / 26;
+    let prog = null, mesh = null, cell0 = 0.5, lodK = 0, ringHalf = 56;
+    const oceanPrograms = [], oceanMeshes = [];
     const jac = new Float32Array(32);
     let wakeProg = null, wakeA = null, wakeB = null, wakeN = 512;
     let wakeCx = 0, wakeCz = 0, wakeValid = false, wakeT = 0;
@@ -1309,19 +1615,23 @@ void main(){
     let nStamps = 0;
 
     // --------------------------------------------------------------------------
-    // Mesh: LEVELS concentric square rings of (2M)^2 cells. Vertex = (ix, iz, level);
-    // the vertex shader scales by the level's cell size and snaps each level to its
-    // own world grid, so vertices never swim. Finer levels overlap the hole of the
-    // next coarser one by >= 1 cell (no stitching needed: both evaluate the same field).
+    // Each ring meets the next one along a shared even-vertex edge. The vertex
+    // shader shifts the inner boundary to follow the finer grid's snapped centre.
     // --------------------------------------------------------------------------
     function buildMesh(M, LEVELS) {
       const side = 2 * M + 1;
-      const hole = M / 2 - 2;
+      const hole = M / 2;
       const map = new Int32Array(side * side);
       const pos = [], idx = [];
       for (let L = 0; L < LEVELS; L++) {
         map.fill(-1);
         const vert = (i, j) => {
+          if (L < LEVELS - 1) {
+            // Collapse the edge midpoint into the preceding even vertex. The
+            // surviving edge has the same topology as the adjacent coarse edge.
+            if (Math.abs(i) === M && j % 2 !== 0) j--;
+            if (Math.abs(j) === M && i % 2 !== 0) i--;
+          }
           const k = (j + M) * side + (i + M);
           let v = map[k];
           if (v < 0) { v = map[k] = pos.length / 3; pos.push(i, j, L); }
@@ -1330,7 +1640,8 @@ void main(){
         for (let j = -M; j < M; j++) for (let i = -M; i < M; i++) {
           if (L > 0 && i >= -hole && i < hole && j >= -hole && j < hole) continue;
           const a = vert(i, j), b = vert(i, j + 1), c = vert(i + 1, j), d = vert(i + 1, j + 1);
-          idx.push(a, b, c, c, b, d);
+          if (a !== b && a !== c && b !== c) idx.push(a, b, c);
+          if (c !== b && c !== d && b !== d) idx.push(c, b, d);
         }
       }
       return TW.glx.mesh({ attribs: [{ loc: 0, size: 3, data: new Float32Array(pos) }], indices: new Uint32Array(idx) });
@@ -1339,23 +1650,62 @@ void main(){
     const VS = `
 #include <waves>
 layout(location=0) in vec3 aPos;   // xy = integer lattice coords, z = ring level
-uniform float uCell0; uniform float uLodK;
+uniform float uCell0; uniform float uLodK; uniform float uRingHalf;
 uniform sampler2D uDetA; uniform sampler2D uDetB; uniform vec4 uDetK;
 out vec3 vP; out vec2 vRest; out vec3 vN; out vec2 vHC;
+#ifdef OCEAN_TSUNAMI
+out vec4 vTsu; out vec4 vTsuFlow; // masks, then slope xz and horizontal current
+out vec4 vTsuSurface; // flow heading, signed profile coordinate, local presence
+#endif
 // height of one baked chop layer (same uv as chop() in the fragment shader, so geometry and shading agree)
 float chopH(sampler2D tx, vec2 q, vec2 cs, float T, float spd, float lod){
   vec2 r = vec2(cs.x*q.x + cs.y*q.y, -cs.y*q.x + cs.x*q.y);
   return textureLod(tx, vec2((r.x - uTime*spd)/T, r.y/(T*1.5)), lod).b;
 }
+#if defined(OCEAN_TSUNAMI) && defined(OCEAN_RAIN)
+vec2 focusCrest(vec2 p) {
+  vec2 move = vec2(0.0);
+  float sum = 0.0;
+  for (int i=0; i<TW_PACKETS;i++) {
+    if (float(i) >= uTsunami.x) break;
+    vec4 A=uTsuA[i], B=uTsuB[i]; vec2 side=vec2(A.y,-A.x);
+    float a=(dot(p,side)-B.x)/B.y;
+    if (abs(a) > 1.45 || abs(dot(p,A.xy)-A.z) > A.w*3.3 || B.z < 8.0) continue;
+    float profile=(dot(p,A.xy)-A.z)/A.w-twTsuBend(a,uTsuC[i].x)-0.27;
+    float k=exp(-5.2*profile*profile)*(1.0-smoothstep(0.56,1.45,abs(a)))*smoothstep(8.0,50.0,B.z);
+    move -= A.xy*(0.51*A.w*profile*k);
+    sum += k;
+  }
+  return p + move/max(1.0,sum)*smoothstep(25.0,76.0,distance(p,uBoat.xz));
+}
+#endif
 void main(){
   float c = uCell0*exp2(aPos.z);
   vec2 snap = floor(uCamPos.xz/(2.0*c) + 0.5)*(2.0*c);
   vec2 p = aPos.xy*c + snap;
+  if (aPos.z > 0.5) {
+    vec2 innerSnap = floor(uCamPos.xz/c + 0.5)*c;
+    float edge = max(abs(aPos.x), abs(aPos.y)) - uRingHalf*0.5;
+    p += (innerSnap - snap)*(1.0 - smoothstep(0.0, 4.0, edge));
+  }
+#if defined(OCEAN_TSUNAMI) && defined(OCEAN_RAIN)
+  // World-space remapping concentrates samples on the face without adding
+  // vertices across the whole ocean or changing the seam between rings.
+  p = focusCrest(p);
+#endif
   float dcam = distance(p, uCamPos.xz);
   float fade = 1.0 - smoothstep(1300.0, 2800.0, dcam);
   vec3 n; float cr;
   vec2 dc = abs(p - uCamPos.xz); twWaveMinL = 1.5*max(dc.x, dc.y)*uLodK;
-  vec3 d = twWave(p, n, cr);
+#ifdef OCEAN_TSUNAMI
+  const float HULL_RADIUS = 12.0;
+  const float CHOP_RADIUS = 40.0;
+  twWaveMinL *= smoothstep(14.0, 45.0, distance(p, uBoat.xz));
+#else
+  const float HULL_RADIUS = 2.6;
+  const float CHOP_RADIUS = 8.5;
+#endif
+  vec3 d = twGerstner(p, n, cr);
   d.y -= uWind.w; d *= fade; d.y += uWind.w;
   // Near the eye the two broadest chop layers also lift the surface itself, so crest silhouettes are irregular curves
   // instead of the straight lines a handful of Gerstner trains draw. It fades out round the skiff, where the hull must
@@ -1365,18 +1715,31 @@ void main(){
     vec2 wd = normalize(uWind.xy + vec2(1e-5)); vec2 wp = vec2(-wd.y, wd.x);
     vec2 q = vec2(dot(p, wd), dot(p, wp));
     float amp = min(mix(0.40, 1.0, uStorm) + 0.22*smoothstep(0.05, 0.9, uDawn), 1.0)*mix(0.80, 1.0, twWaveAtten(p));
-    float lodB = max(log2(c*${BAKE}.0/10.3) + 0.5, 0.0);
+    // The footprint depends on world position. Both rings must land on the
+    // same height along their shared edge, including baked geometry detail.
+    float footprint = max(uCell0, dcam/(uRingHalf*0.76));
+    float lodB = max(log2(footprint*${BAKE}.0/10.3) + 0.5, 0.0);
     float h = (chopH(uDetB, q, vec2(0.8525, -0.5227), 10.3, 2.4, lodB) - uDetK.w)*(10.3*uDetK.y*0.072/${SLOPE_S.toFixed(1)})*(1.0 - smoothstep(35.0, 110.0, dcam));
 #ifndef OCEAN_LOW
-    float lodA = max(log2(c*${BAKE}.0/31.0) + 0.5, 0.0);
+    float lodA = max(log2(footprint*${BAKE}.0/31.0) + 0.5, 0.0);
     h += (chopH(uDetA, q, vec2(0.9287, 0.3709), 31.0, 4.2, lodA) - uDetK.z)*(31.0*uDetK.x*0.085/${SLOPE_S.toFixed(1)});
 #endif
-    d.y += h*amp*nearK*smoothstep(2.6, 8.5, distance(p, uBoat.xz));
+    float hullDist = distance(p, uBoat.xz);
+    d.y += h*amp*nearK*smoothstep(HULL_RADIUS, CHOP_RADIUS, hullDist);
   }
-  vP = vec3(p.x, 0.0, p.y) + d;
   vRest = p;
   vN = normalize(mix(vec3(0.0, 1.0, 0.0), n, fade));
   vHC = vec2(d.y - uWind.w, cr*fade);
+#ifdef OCEAN_TSUNAMI
+  vTsu = vec4(0.0); vTsuFlow = vec4(0.0); vTsuSurface = vec4(0.0);
+  if (uTsunami.x > 0.5) {
+    vec2 at = p + d.xz, current;
+    vec3 w = twTsunami(at, twWorld(at).r, vTsu, current, vTsuSurface);
+    d.y += w.x;
+    vTsuFlow = vec4(w.yz, current);
+  }
+#endif
+  vP = vec3(p.x, 0.0, p.y) + d;
   gl_Position = uViewProj*vec4(vP, 1.0);
 }`;
 
@@ -1474,6 +1837,14 @@ void main(){
 #include <light>
 #include <fog>
 #include <sky>
+#include <coast>
+#include <foamread>
+#ifdef OCEAN_TSUNAMI
+#include <surgeMaterial>
+#endif
+uniform int uWaterDebug;
+uniform bool uHasRefraction;
+uniform sampler2D uRefractColor, uRefractDepth;
 uniform sampler2D uWake;      // boat-centred wake: R = fresh thin foam lines, G = churned band astern
 uniform sampler2D uDetA;      // baked chop, pattern A: RG = normal.xz, B = height, A = crest
 uniform sampler2D uDetB;      // baked chop, pattern B
@@ -1482,9 +1853,50 @@ uniform vec4 uWakeRect;       // xy = centre (world xz), z = 1/size, w = 1 when 
 uniform vec4 uJac[8];         // per wave: cos/sin of the two fixed foam-age phase lags (1.2 s, 2.6 s)
 uniform vec4 uDetK;           // x, y = gains that bring pattern A / B to unit rms slope; z, w = their mean heights
 in vec3 vP; in vec2 vRest; in vec3 vN; in vec2 vHC;
+#ifdef OCEAN_TSUNAMI
+in vec4 vTsu; in vec4 vTsuFlow; in vec4 vTsuSurface;
+#else
+const vec4 vTsu = vec4(0.0), vTsuFlow = vec4(0.0);
+#endif
 out vec4 o;
 
 float sat(float x){ return clamp(x, 0.0, 1.0); }
+
+#ifdef OCEAN_TSUNAMI
+// Use horizontal and vertical charts in the packet frame. Blend their samples,
+// so a steep face keeps metre-scale cells without stretching its XZ projection.
+vec4 twSurgeDetail(vec3 P, vec3 dx, vec3 dy, vec2 flow, vec2 heading, float slope) {
+  vec2 side = vec2(heading.y,-heading.x);
+  float drift = dot(flow,heading);
+  vec2 q = vec2(dot(P.xz,side)-uTime*dot(uWind.xy,side)*0.63,dot(P.xz,heading)-uTime*(1.8+drift*0.3));
+  vec2 gx = vec2(dot(dx.xz,side),dot(dx.xz,heading));
+  vec2 gy = vec2(dot(dy.xz,side),dot(dy.xz,heading));
+  vec2 r = vec2(q.x+31.0,-P.y+uTime*(1.1+max(drift,0.0)*0.24));
+  vec2 rx = vec2(gx.x,-dx.y), ry = vec2(gy.x,-dy.y);
+  float face = smoothstep(0.48,1.37,abs(slope));
+  vec3 a = textureGrad(uNoiseTex,q*0.047,gx*0.047,gy*0.047).rgb;
+  vec3 b = textureGrad(uNoiseTex,r*0.047,rx*0.047,ry*0.047).rgb;
+  const vec2 cell = vec2(0.18,0.137);
+  vec4 film = textureGrad(uLace,q*cell+(a.rg-0.5)*0.25,gx*cell,gy*cell);
+  vec4 fall = textureGrad(uLace,r*cell+(b.rg-0.5)*0.25,rx*cell,ry*cell);
+  vec3 variation = mix(a,b,face);
+  vec4 lace = mix(film,fall,face);
+  return vec4(variation.r,lace.r,lace.a,variation.g);
+}
+vec3 twSurgeFoam(vec3 P, vec2 heading, float phase, vec4 masks, vec3 field, vec4 detail) {
+  float activity = twBreakPattern(P.xz,heading);
+  float collar = (1.0-smoothstep(0.04,0.19,abs(phase-0.035)))*masks.x;
+  float kernel = smoothstep(0.43,0.76,detail.x*0.73+detail.w*0.27);
+  float impact = masks.z*(1.0-smoothstep(1.2,8.5,P.y));
+  float dense = kernel*max(collar*activity*0.85, smoothstep(0.36,0.91,field.g)*0.44);
+  dense = max(dense,impact*kernel*0.35);
+  float fragmented = smoothstep(0.36,0.64,detail.w+0.19*(detail.x-0.5));
+  float lace = smoothstep(0.49,0.74,detail.y+detail.z*0.12);
+  float trailing = smoothstep(0.10,0.53,field.r)*fragmented;
+  float film = lace*max(trailing*0.44,collar*activity*0.36)*mix(0.42,1.0,kernel);
+  return vec3(dense,film,kernel);
+}
+#endif
 
 #ifdef OCEAN_RAIN
 // one layer of expanding rain rings; returns a slope perturbation
@@ -1524,10 +1936,36 @@ float backlit(vec3 L, vec3 N, vec3 V){
 
 void main(){
   vec2 p = vRest;
+#ifdef OCEAN_TSUNAMI
+  vec3 dpdx = dFdx(vP), dpdy = dFdy(vP);
+#endif
   vec3 toCam = uCamPos.xyz - vP; float dist = length(toCam); vec3 V = toCam/dist;
   vec4 wm = twWorld(vP.xz);
-  if (wm.r > 0.45) discard;                              // the sea never lies on land: a swell that overtops a low shore is cut away
-  float landK = 1.0 - smoothstep(0.08, 0.40, wm.r);      // ... and no surf is drawn where the map says ground
+  bool inundation = vTsu.x + vTsu.z + vTsu.w > 0.015;
+  if (uWaterDebug != 2 && uWaterDebug != 17) {
+#ifdef OCEAN_TSUNAMI
+    // Opaque terrain already writes depth. Apply the runup mask only to the
+    // thin shoreline sheet, where upstream connectivity matters.
+    float clearance = vP.y-wm.r;
+    if (wm.r > 0.45 && !inundation) discard;
+    if (wm.r > 0.45 && clearance < 1.3) {
+      float reachable = twRunup(vP.xz,normalize(vTsuSurface.xy+vec2(1e-5)),vP.y);
+      if (clearance < mix(1.20,-0.22,reachable)) discard;
+    }
+#else
+    if (wm.r > 0.45) discard;
+#endif
+  }
+  if ((uWaterDebug >= 1 && uWaterDebug <= 3) || uWaterDebug == 12 || uWaterDebug == 17) {
+    vec3 normal = normalize(vN);
+    float form = clamp(dot(normal,normalize(vec3(-0.4,0.7,0.58))),0.0,1.0);
+    vec3 body = vec3(0.16,0.24,0.32)*(0.45+0.9*form) + vec3(0.10)*smoothstep(0.0,60.0,vP.y);
+    if (!gl_FrontFacing) body = vec3(0.75,0.16,0.09);
+    if (uWaterDebug == 3 || uWaterDebug == 12) body *= 0.24;
+    o = vec4(body,1.0);
+    return;
+  }
+  float landK = 1.0 - smoothstep(0.08, 0.40, wm.r);
   float depth = max(-wm.r, 0.0); float shore = wm.g;
   float ta = clamp((-wm.r - 0.5)/22.0, 0.0, 1.0); float att = 0.16 + 0.84*ta*ta*(3.0 - 2.0*ta);
   float fp = max(length(dFdx(p)), length(dFdy(p)));     // metres of sea under one pixel
@@ -1569,7 +2007,16 @@ void main(){
     nn.xz -= (vR*0.16*2.0*vo/s2)*vfun;
   }
 #endif
-  vec3 Nw = normalize(vec3(nn.x*1.4, 1.0 + nn.y, nn.z*1.4));   // the swell alone (slightly exaggerated so the forms read)
+  vec2 slope = nn.xz*1.4 - vTsuFlow.xy*(1.0+nn.y);
+#ifdef OCEAN_TSUNAMI
+  vec3 rawGeom = cross(dpdx, dpdy);
+  if (vTsu.z > 0.02) {
+    // Run-up steepens where the bottom rises, so blend in the geometry's slope.
+    vec3 geom = rawGeom * (rawGeom.y < 0.0 ? -1.0 : 1.0);
+    slope = mix(slope, (1.0+nn.y)*geom.xz/max(geom.y, length(geom)*0.18 + 1e-5), 0.45*vTsu.z);
+  }
+#endif
+  vec3 Nw = normalize(vec3(slope.x, 1.0 + nn.y, slope.y));
 
   // ---- baked chop: four scales, each drifting its own way round the wind; the mips relax it with distance
   float gust = 1.0, streakC = 0.0;
@@ -1656,6 +2103,42 @@ void main(){
   }
 
   vec3 N = normalize(vec3(Nw.x + gw.x*Nw.y, Nw.y, Nw.z + gw.y*Nw.y));
+  if (uWaterDebug == 4) { o = vec4(N*0.5+0.5,1.0); return; }
+  if (!gl_FrontFacing) {
+    // Light above reaches the observer through Snell's window. Looking along
+    // the underside instead reflects the dark water and the suspended veil.
+    vec3 underside = -normalize(mix(Nw,N,0.58));
+    vec3 ray = refract(-V,underside,1.333);
+    float critical = 1.0-1.333*1.333*(1.0-pow(clamp(dot(underside,V),0.0,1.0),2.0));
+    float window = smoothstep(0.0,0.18,critical);
+    vec3 sky = twSkyReflect(normalize(ray+vec3(1e-5,0.006,0.0)));
+    vec3 skyIn = sky/(1.0+dot(sky,vec3(0.32,0.5,0.18)))*vec3(0.40,0.69,0.76);
+    float hit = 0.0;
+    if (uHasRefraction && window > 0.002 && dist < 80.0) {
+      // Look for nearby air-side silhouettes along the refracted ray in a
+      // separate opaque-scene copy. Missing and offscreen rays use the sky.
+      vec4 screen = uViewProj*vec4(vP+ray*4.0,1.0);
+      vec2 uv = screen.xy/max(screen.w,0.001)*0.5+0.5;
+      if (all(greaterThan(uv,vec2(0.002))) && all(lessThan(uv,vec2(0.998)))) {
+        float z = texture(uRefractDepth,uv).r;
+        if (z < 0.9997) {
+          vec4 opaque = uInvViewProj*vec4(uv*2.0-1.0,z*2.0-1.0,1.0);
+          vec3 delta = opaque.xyz/opaque.w-vP;
+          float run = dot(delta,ray);
+          float error = length(delta-ray*run);
+          hit = smoothstep(0.02,0.35,run)*(1.0-smoothstep(9.0,18.0,run));
+          hit *= (1.0-smoothstep(0.52,1.8,error))*smoothstep(0.04,0.49,dot(delta,-underside));
+          skyIn = mix(skyIn,texture(uRefractColor,uv).rgb*vec3(0.49,0.67,0.73),hit);
+        }
+      }
+    }
+    vec3 deep = vec3(0.007,0.023,0.036)*(0.72+uDawn*0.8);
+    float caustic = smoothstep(0.44,0.74,la.b*0.58+la.r*0.25+0.17*hd);
+    vec3 under = mix(deep,skyIn*(0.74+caustic*0.26),window);
+    if (uWaterDebug == 14) under = vec3(window,hit,caustic*window);
+    o = vec4(uWaterDebug == 14 ? under : twFog(under,vP),1.0);
+    return;
+  }
   float ndv = dot(N, V);
   if (ndv < 0.03) { N = normalize(N + V*(0.03 - ndv)); ndv = dot(N, V); }
   ndv = max(ndv, 0.0);
@@ -1708,10 +2191,33 @@ void main(){
   cov = max(cov, hullFroth);
   cov = max(cov, cV);
   cov = max(cov, max(wk.r*0.90, wk.g*0.66));
+  vec3 surge = vec3(0.0);
+#ifdef OCEAN_TSUNAMI
+  float mass = vTsuSurface.w;
+  float phase = vTsuSurface.z;
+  vec2 heading = normalize(vTsuSurface.xy+vec2(1e-4,0.0));
+  float packetSlope = dot(vTsuFlow.xy,heading);
+  vec3 deposited = twLife(vP.xz);
+  if (uWaterDebug == 5) { o = vec4(vTsu.x*twBreakPattern(vP.xz,heading),vTsu.y,vTsu.z,1.0); return; }
+  if (uWaterDebug == 6) { o = vec4(deposited,1.0); return; }
+  if (uWaterDebug == 8) { o = vec4(0.5+0.5*tanh(vTsuFlow.zw*0.12),mass,1.0); return; }
+  if (mass > 0.012) {
+    vec4 detail = twSurgeDetail(vP,dpdx,dpdy,vTsuFlow.zw,heading,packetSlope);
+    if (uWaterDebug == 7) { o = vec4(detail.xyz,1.0); return; }
+    surge = twSurgeFoam(vP,heading,phase,vTsu,deposited,detail);
+  }
+  float packet = smoothstep(0.045,0.62,mass);
+  float newFoam = max(surge.x*0.88,surge.y*0.72);
+  float residual = smoothstep(0.28,0.82,deposited.r)*smoothstep(0.57,0.78,F)*0.21;
+#endif
   cov *= 1.0 - throat;
   float tF = mix(0.93, 0.30, cov);                           // even the heart of a breaker keeps dark holes
   float ew = 0.040 + sat(fp*0.6)*0.14;                       // soft but defined
   float foam = max(smoothstep(tF - ew, tF + ew, F)*smoothstep(0.0, 0.07, cov), shoreFar)*0.94;
+#ifdef OCEAN_TSUNAMI
+  float localWake = max(hullFroth,wk.r*0.65+wk.g*0.25)*smoothstep(0.43,0.73,F);
+  foam = max(mix(foam,max(foam*0.14,localWake),packet),max(residual,newFoam*packet));
+#endif
   float thick = smoothstep(tF, tF + 0.30, F)*(0.70 + 0.30*bub);
 
   // ---- light
@@ -1741,6 +2247,16 @@ void main(){
   scat = mix(scat, vec3(0.90, 1.0, 1.18)*dot(scat, vec3(0.3, 0.5, 0.2)), 0.48*D);   // dawn: slate, not teal
   vec3 Eb = (E - Elan)*(flashK*mix(1.0, 0.40, D));          // no lantern on the water body at all: its light arrives only as glints
   vec3 body = scat*Eb*(1.35*occ);
+#ifdef OCEAN_TSUNAMI
+  if (uOceanVolume.z > 1.5 && depth < 14.0 && depth > 0.08 && vP.y < 4.0) {
+    vec3 ray = refract(-V,N,0.75);
+    float path = min(25.0,depth/max(0.17,-ray.y));
+    vec4 seabed = twWorld(vP.xz + ray.xz*path);
+    vec3 sand = mix(vec3(0.095,0.105,0.087),vec3(0.18,0.155,0.107),seabed.b);
+    vec3 absorption = exp(-path*mix(0.42,0.17,uOceanLook.w)*vec3(2.2,0.81,0.93));
+    body += sand*Eb*absorption*0.30*(1.0-smoothstep(6.0,14.0,depth));
+  }
+#endif
   body += uAmbient.rgb*vec3(0.30, 0.70, 1.0)*(0.085*occ*(1.0 - D)*flashK);   // a little sky-lit lift so wave forms never crush to black
   body = mix(body, vec3(0.62, 0.74, 1.0)*(dot(body, vec3(0.3, 0.5, 0.2))*1.1), fl*0.75);   // lightning: steel, not turquoise
   body *= 1.0 - 0.55*vDark;
@@ -1819,6 +2335,22 @@ void main(){
 #endif
   wcol = mix(wcol, vec3(0.78, 0.93, 1.0)*dot(wcol, vec3(0.3, 0.5, 0.2)), 0.34*(1.0 - D))*mix(0.70, 1.0, D);
   vec3 col = wcol + sss*(1.0 - 0.5*F0) + spec;
+#ifdef OCEAN_TSUNAMI
+  if (mass > 0.012) {
+    float foot = smoothstep(0.13,0.92,phase);
+    float activeLip = twBreakPattern(vP.xz,heading);
+    float thinLip = vTsu.x*activeLip*(1.0-smoothstep(0.045,0.23,abs(phase)));
+    float thickness = mix(5.0+7.0*foot,0.31+0.56*(1.0-activeLip),thinLip);
+    vec3 absorption, transmission, glints;
+    float rough = clamp(0.104+0.11*foot+0.30*foam+0.28*sqrt(sig2),0.12,0.54);
+    vec3 liquid = twLiquid(vP,N,Nw,V,heading,foot,thickness,rough,1.0-foam,absorption,transmission,glints);
+    col = mix(col,liquid,smoothstep(0.18,0.52,mass));
+    if (uWaterDebug == 9) { o = vec4(absorption,1.0); return; }
+    if (uWaterDebug == 10) { o = vec4(transmission*5.0,1.0); return; }
+    if (uWaterDebug == 11) { o = vec4(glints*3.0,1.0); return; }
+  }
+#endif
+  if (uWaterDebug == 11) { o = vec4(spec*3.0,1.0); return; }
   col *= hullAO;
 
   // foam is lit, never self-luminous, and never the brightest thing in the frame: blue-grey under the moon, warm by the
@@ -1834,6 +2366,18 @@ void main(){
   // foam is a diffuser, not a mirror: lamp light on it is a pale gold wash, never a saturated orange patch
   foamCol = mix(foamCol, vec3(0.95, 0.99, 1.05)*dot(foamCol, vec3(0.3, 0.5, 0.2)), 0.80*(1.0 - D));
   foamCol = max(foamCol, mix(vec3(0.068, 0.079, 0.094), vec3(0.98, 0.90, 0.76), D)*shoreFar);   // the distant surf line: never darker than mid-grey by night, cream by day
+#ifdef OCEAN_TSUNAMI
+  if (packet > 0.001) {
+    float face = smoothstep(0.13,0.78,phase);
+    vec3 light = uAmbient.rgb*0.63 + uMoonColor.rgb*twRidgeLight(uMoonDir.xyz,heading,face)
+       *(0.16+0.46*max(dot(Nw,uMoonDir.xyz),0.0));
+    light += uSunColor.rgb/(1.0+0.42*uSunColor.r)*twRidgeLight(uSunDir.xyz,heading,face)
+       *(0.12+0.31*max(dot(Nw,uSunDir.xyz),0.0));
+    light += vec3(0.37,0.49,0.64)*(uFlash/(1.0+1.8*uFlash))*(0.15+0.62*max(dot(Nw,Lf),0.0));
+    vec3 foamTint = mix(vec3(0.28,0.39,0.45),vec3(0.64,0.72,0.74),surge.x);
+    foamCol = mix(foamCol,foamTint*light*(0.65+0.35*surge.z),packet);
+  }
+#endif
   col = mix(col, foamCol*mix(1.0, hullAO, 0.25), foam);
 
   // ---- haze: the general fog, plus sea-level spray that swallows the water faster than the air above it
@@ -2018,22 +2562,34 @@ void main(){
       return null;
     }
 
-    function compileVariant(q) {
-      const def = (q <= 0 ? '#define OCEAN_LOW\n' : q >= 2 ? '#define OCEAN_RAIN\n' : '') + (TW.ocean.debugShore ? '#define OCEAN_DEBUG_SHORE\n' : '');
-      return TW.glx.program(def + VS, def + FS, 'ocean-q' + q);
+    function compileVariant(q, tsunami) {
+      const def = (q <= 0 ? '#define OCEAN_LOW\n' : q >= 2 ? '#define OCEAN_RAIN\n' : '') +
+        (TW.ocean.debugShore ? '#define OCEAN_DEBUG_SHORE\n' : '') + (tsunami ? '#define OCEAN_TSUNAMI\n' : '');
+      return TW.glx.program(def + VS, def + FS, 'ocean-q' + q + (tsunami ? '-tsunami' : ''));
     }
 
     TW.ocean = {
       // swap the fragment path at run time (0 = phone, 1 = default, 2 = + a fifth chop layer and rain rings); keeps the old one if the new one fails
-      setShaderQuality(q) { const p = compileVariant(q | 0); if (p.ok) { prog = p; lodK = (q | 0) <= 0 ? holeK : 0; } return p.ok; },
+      setShaderQuality(q) {
+        q = TW.clamp(q | 0, 0, 3);
+        const path = Math.min(2, q);
+        const tsunami = TW.state.tsunami.mode !== 'classic';
+        const key = path + (tsunami ? 3 : 0);
+        const p = oceanPrograms[key] || (oceanPrograms[key] = compileVariant(path, tsunami));
+        if (!p.ok) return false;
+        const M = [36, 56, 64, 72][q];
+        levels = q === 0 ? 9 : 10;
+        cell0 = Math.ceil(1024 * EXTENT / (M * Math.pow(2, levels - 1))) / 1024;
+        ringHalf = M;
+        lodK = q === 0 ? 2 / M : 0;
+        mesh = oceanMeshes[q] || (oceanMeshes[q] = buildMesh(M, levels));
+        prog = p;
+        return true;
+      },
 
       init() {
         const gl = TW.gl, q = TW.quality ? TW.quality.level : 1;
-        const M = q <= 0 ? 36 : q >= 2 ? 72 : 56;
-        levels = q <= 0 ? 9 : 10;
-        cell0 = EXTENT / (M * Math.pow(2, levels - 1));
-        holeK = 1 / (M / 2 - 2); lodK = q <= 0 ? holeK : 0;
-        mesh = buildMesh(M, levels);
+        TW.ocean.setShaderQuality(q);
         for (let i = 0; i < 8; i++) { const L = TW.env.waveSet[i][0], w = Math.sqrt(2 * Math.PI * 9.81 / L); jac[i * 4] = Math.cos(1.2 * w); jac[i * 4 + 1] = Math.sin(1.2 * w); jac[i * 4 + 2] = Math.cos(2.6 * w); jac[i * 4 + 3] = Math.sin(2.6 * w); }
         // baked detail: two different tiling chop patterns + the foam lace
         const a = bake(BAKE_WAVE_FS, 'ocean-bake-a', (p) => { p.set1f('uSeed', 1.37); p.set1i('uVar', 0); }, chopStats);
@@ -2042,7 +2598,6 @@ void main(){
         detK[0] = a.out.gain; detK[1] = b.out.gain; detK[2] = a.out.mean; detK[3] = b.out.mean;
         laceTex = bake(BAKE_LACE_FS, 'ocean-bake-lace', null, equaliseLace).tex;
         TW.ocean.bakeStats = { a: a.out, b: b.out };
-        prog = compileVariant(q);
         wakeProg = TW.glx.program(TW.glsl.fsvs, WAKE_FS, 'ocean-wake');
         wakeN = q <= 0 ? 256 : 512;
         // RGBA8 on purpose: works with or without float render targets
@@ -2058,7 +2613,11 @@ void main(){
       // Leave a mark on the water at world (x, z): strength 0..1, radius in metres. Call every frame for a continuous
       // wake or once for a splash; stamps combine by maximum, so overlapping callers never over-brighten. External stamps
       // go to the churn channel (lace that breaks up as it fades) and are kept to about a hull-width.
-      addWake(x, z, strength01, radiusM) { stamp(x, z, (strength01 === undefined ? 1 : strength01) * 0.75, Math.min((radiusM || 1.2) * 0.42, 0.55), 0, 1); },
+      addWake(x, z, strength01, radiusM) {
+        const strength = strength01 === undefined ? 1 : strength01;
+        stamp(x,z,strength*0.75,Math.min((radiusM || 1.2)*0.42,0.55),0,1);
+        if (TW.state.tsunami.count && strength > 0.09) TW.foam.stamp(x,z,strength*0.15,Math.max(3,radiusM || 1));
+      },
 
       update(dt) {
         if (TW.state.phase === 'paused') return;
@@ -2073,19 +2632,292 @@ void main(){
         prog.use();
         prog.set1f('uCell0', cell0);
         prog.set1f('uLodK', lodK);
+        prog.set1f('uRingHalf', ringHalf);
         { const lj = prog.loc('uJac[0]'); if (lj) TW.gl.uniform4fv(lj, jac); }
         prog.setTex('uDetA', 1, detA);
         prog.setTex('uDetB', 2, detB);
         prog.setTex('uLace', 3, laceTex);
         prog.setTex('uWake', 0, wakeA.tex);
+        TW.foam.bind(prog);
         prog.set4f('uWakeRect', wakeCx, wakeCz, 1 / WAKE_SIZE, wakeValid ? 1 : 0);
         prog.set4f('uDetK', detK[0], detK[1], detK[2], detK[3]);
         if (TW.sky && TW.sky.drift) gl.uniform4fv(prog.loc('uSkyDrift'), TW.sky.drift);
         if (TW.sky && TW.sky.heartU) { const hu = TW.sky.heartU(); gl.uniform4fv(prog.loc('uHeartA'), hu.subarray(0, 4)); gl.uniform4fv(prog.loc('uHeartB'), hu.subarray(4, 8)); }
+        const debug = TW.waterDebug.mode;
+        prog.set1i('uWaterDebug', debug);
+        const marine = TW.state.tsunami;
+        const twoSided = marine.waterView !== 'above' || debug === TW.waterDebug.modes.faces;
+        const refractScene = marine.mode !== 'classic' && marine.waterView !== 'above' && TW.quality.level >= 1
+          ? TW.post.copyWaterScene(true) : null;
+        prog.set1i('uHasRefraction', refractScene ? 1 : 0);
+        if (refractScene) {
+          prog.setTex('uRefractColor', 9, refractScene.tex);
+          prog.setTex('uRefractDepth', 10, refractScene.depthTex);
+        }
+        if (twoSided) gl.disable(gl.CULL_FACE);
         mesh.draw();
+        if (twoSided) gl.enable(gl.CULL_FACE);
         gl.activeTexture(gl.TEXTURE0);
       },
     };
+  })();
+
+  // ===== 22-breaking-waves.js =====
+  // Instanced ribbons describe only the aerated lip and the falling curtain.
+  // The displaced heightfield remains the authoritative water surface.
+  (function () {
+    'use strict';
+    const TW = window.TW;
+    const STRIPS = 28, LATERAL = 13, ARC = 10;
+    let program, mesh;
+    const VS = `
+#include <waves>
+#include <surgeMaterial>
+layout(location=0) in vec2 aUV;
+out vec3 vP; out vec3 vCurve; flat out vec2 vHeading;
+out vec4 vRibbon;   // strength, arc, across strip, seed
+void main(){
+  int packet = gl_InstanceID/${STRIPS};
+  vec4 A = uTsuA[packet], B = uTsuB[packet], C = uTsuC[packet];
+  float index = float(gl_InstanceID - packet*${STRIPS});
+  float seed = index*1.371 + C.x;
+  vHeading = A.xy;
+  vec2 side = vec2(A.y, -A.x);
+  float center = -1.25 + (index + 0.5)*(2.5/${STRIPS}.0);
+  float a = center + (aUV.x-0.5)*(2.5/${STRIPS}.0)*mix(0.78, 0.99, 0.5+0.5*sin(seed*4.1));
+  float face = A.z + A.w*twTsuBend(a, C.x);
+  vec2 at = A.xy*face + side*(B.x + a*B.y);
+  float bed = twWorld(at).r;
+  float shore = smoothstep(-42.0,-2.0,bed)*(1.0-smoothstep(9.0,52.0,bed));
+  float close = distance(at, uBoat.xz);
+  float visible = 1.0-smoothstep(750.0, 1280.0, distance(at,uCamPos.xz));
+  float crestAge = 0.6 + 0.4*sin(A.z*0.012 + seed*0.77);
+  float ragged = 0.48 + 0.52*sin(a*37.0 + C.x + A.z*0.012);
+  float offshore = smoothstep(26.0, 68.0, B.z);
+  float strength = smoothstep(8.0, 32.0, B.z)*(1.0-smoothstep(0.74,1.24,abs(a)));
+  strength *= smoothstep(0.25,0.79, max(shore*0.98,offshore*0.66)*ragged + 0.30*crestAge);
+  strength *= mix(0.13,1.0,twBreakPattern(at,A.xy));
+  strength *= visible*smoothstep(13.0,25.0,close)*smoothstep(0.0,0.8,uOceanLook.x);
+  vRibbon = vec4(strength,aUV.y,aUV.x,seed);
+  if (strength < 0.002 || bed > B.z) {
+    gl_Position = vec4(2.0,2.0,2.0,1.0); vP = vCurve = vec3(0.0); return;
+  }
+  float t = aUV.y;
+  float size = clamp(B.z*0.133,1.5,19.0)*(0.42+0.58*strength)*(0.67+0.33*crestAge);
+  vec2 root = at - A.xy*(A.w*0.08*shore + size*0.68);
+  vec3 n; float crest;
+  vec3 base = vec3(root.x,0.0,root.y) + twWave(root,n,crest);
+  float curl = mix(2.53,3.12,strength);
+  float arc = t*curl;
+  float fray = sin(a*263.0+seed+uTime*2.0)*t*t*t;
+  float forward = size*(1.09*sin(arc)+1.05*t+fray*0.14);
+  float up = size*(0.69*sin(arc)-1.16*t*t*t-0.23+0.19*fray);
+  vec2 xz = base.xz + A.xy*forward + uWind.xy*(0.13*size*t*t);
+  vP = vec3(xz.x,base.y+up,xz.y);
+  vec2 tangent = vec2(1.09*curl*cos(arc)+1.05,0.69*curl*cos(arc)-3.48*t*t);
+  vCurve = normalize(vec3(-A.x*tangent.y,tangent.x,-A.y*tangent.y));
+  gl_Position = uViewProj*vec4(vP,1.0);
+}
+`;
+    const FS = `
+#include <light>
+#include <fog>
+#include <noise>
+#include <surgeMaterial>
+in vec3 vP; in vec3 vCurve; in vec4 vRibbon; flat in vec2 vHeading;
+uniform int uWaterDebug;
+out vec4 o;
+void main(){
+  float arc = vRibbon.y, lateral = vRibbon.z, strength = vRibbon.x;
+  float tear = smoothstep(0.24,0.84,arc);
+  vec2 side = vec2(vHeading.y,-vHeading.x);
+  vec2 uv = vec2(dot(vP.xz,side),vP.y)*vec2(0.095,0.17)+vec2(0.0,uTime*0.31);
+  vec3 lace = twTexNoise(uv).rgb;
+  float edge = smoothstep(0.0,0.115,lateral)*(1.0-smoothstep(0.88,1.0,lateral));
+  float fragments = smoothstep(0.29+0.23*tear,0.61+0.18*tear,lace.r*0.66+lace.g*0.44);
+  float alpha = smoothstep(0.08,0.35,strength)*edge*smoothstep(0.05,0.24,arc);
+  alpha *= mix(1.0,fragments,tear)*(1.0-smoothstep(0.82,1.0,arc));
+  // Write the nearest sheet once, with a softened silhouette and torn edge.
+  if (alpha < 0.105) discard;
+  vec3 V = normalize(uCamPos.xyz-vP);
+  vec3 N = normalize(cross(dFdx(vP),dFdy(vP)));
+  vec3 curved = normalize(vCurve);
+  N = normalize(mix(faceforward(curved,-V,curved),faceforward(N,-V,N),0.46));
+  vec3 absorb, transmission, glints;
+  vec3 water = twLiquid(vP,N,N,V,vHeading,tear,0.42+0.92*(1.0-tear),0.17+0.19*tear,0.7,absorb,transmission,glints);
+  float bubbles = smoothstep(0.59,0.79,lace.g*0.73+lace.b*0.37)*(0.25+0.75*tear);
+  vec3 light = twAmbient(N)*0.78 + uMoonColor.rgb*(0.19+0.43*max(dot(N,uMoonDir.xyz),0.0));
+  light += uSunColor.rgb/(1.0+0.40*uSunColor.r)*(0.09+0.47*max(dot(N,uSunDir.xyz),0.0));
+  light += vec3(0.26,0.39,0.57)*(uFlash/(1.0+1.7*uFlash))*max(dot(N,normalize(uLightningPos.xyz-vP)),0.0);
+  vec3 color = mix(water,light*vec3(0.54,0.66,0.69),bubbles*0.76);
+  if (uWaterDebug == 3) {
+    color = gl_FrontFacing ? vec3(0.10,0.72,0.50) : vec3(0.85,0.38,0.12);
+    o = vec4(color*(0.44+0.56*abs(dot(N,V))),1.0);
+    return;
+  }
+  o = vec4(twFog(color,vP)*alpha,alpha);
+}
+`;
+    function build(columns, rows) {
+      const uv = [], idx = [];
+      for (let j=0; j<=rows; j++) for (let i=0; i<=columns; i++) uv.push(i/columns,j/rows);
+      for (let j=0; j<rows; j++) for (let i=0; i<columns; i++) {
+        const a = j*(columns+1)+i, b = a+columns+1;
+        idx.push(a,b,a+1, a+1,b,b+1);
+      }
+      return TW.glx.mesh({ attribs:[{ loc:0, size:2, data:new Float32Array(uv) }], indices:new Uint16Array(idx) });
+    }
+    const variants = [];
+    TW.breaking = {
+      draw() {
+        const q = TW.quality.level, count = TW.state.tsunami.count;
+        if (!count || q < 1 || TW.tsunami.settings.breaking <= 0.001 || TW.state.tsunami.waterDepth > 0.8) return;
+        program ||= TW.glx.program(VS, FS, 'breaking-ribbons');
+        if (!program.ok) return;
+        mesh = variants[q] || (variants[q] = build(q === 3 ? LATERAL : q === 2 ? 9 : 5, q === 3 ? ARC : q === 2 ? 7 : 5));
+        const gl = TW.gl;
+        gl.disable(gl.CULL_FACE);
+        gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(true);
+        program.use().set1i('uWaterDebug', TW.waterDebug.mode);
+        mesh.draw(count*STRIPS);
+      },
+    };
+  })();
+
+  // ===== 23-ocean-foam.js =====
+  (function () {
+    'use strict';
+    const TW = window.TW;
+    const span = 1420, interval = 1/18;
+    let read, write, program, elapsed = 0, remaining = 0, cx = 0, cz = 0;
+    let valid = false, resetPending = true, deposits = 0;
+    const stamps = new Float32Array(24);
+    TW.glsl.coast = `
+#include <env>
+// A short upstream barrier test rejects isolated wet patches behind island
+// ridges. Overland run-up can reach a connected low saddle or open shoreline.
+float twRunup(vec2 p, vec2 heading, float water) {
+  vec2 side = vec2(heading.y,-heading.x);
+  vec2 a = p-heading*24.0, b = p-heading*62.0;
+  float crest = max(twWorld(a).r, twWorld(b).r);
+  float escape = min(twWorld(a+side*13.0).r,twWorld(a-side*13.0).r);
+  return 1.0-smoothstep(water-1.25,water+0.75,min(crest,escape+4.0));
+}
+`;
+    TW.glsl.foamread = `
+uniform sampler2D uLifeMap;   // R thin/residual foam, G aerated water, B persistent wet rock
+uniform vec4 uLifeRect;     // xy centre, z inverse span, w valid
+vec3 twLife(vec2 p) {
+  if (uLifeRect.w < 0.5) return vec3(0.0);
+  vec2 uv = (p-uLifeRect.xy)*uLifeRect.z+0.5;
+  vec2 edge = smoothstep(vec2(0.0),vec2(0.055),uv)*smoothstep(vec2(0.0),vec2(0.055),1.0-uv);
+  return texture(uLifeMap,uv).rgb*(edge.x*edge.y);
+}
+`;
+    const FS = `
+#include <waves>
+#include <coast>
+#include <noise>
+#include <surgeMaterial>
+in vec2 vUV; out vec4 o;
+uniform sampler2D uPrev;
+uniform vec4 uRect;   // new centre, span, time step
+uniform vec4 uOld;    // previous centre, old span, valid
+uniform vec4 uDeposits[6]; // position, strength, radius
+void main(){
+  vec2 p = uRect.xy + (vUV-0.5)*uRect.z;
+  vec4 map = twWorld(p), masks, surface;
+  vec2 flow;
+  vec3 surge = twTsunami(p,map.r,masks,flow,surface);
+  vec2 dir = length(surface.xy) > 0.02 ? normalize(surface.xy) : normalize(uWind.xy);
+  vec2 side = vec2(dir.y,-dir.x);
+  float life = surface.w, onLand = smoothstep(-0.25,0.85,map.r);
+  float level = surge.x + uWind.w;
+  float wet = smoothstep(-0.22,0.58,level-map.r);
+  if (map.r > 0.3 && wet > 0.001) wet *= twRunup(p,dir,level);
+  vec4 noise = twTexNoise(p*0.009 + vec2(uTime*0.003,-uTime*0.002));
+  flow += uWind.xy*(1.3+uStorm*1.8) + side*(noise.g-0.5)*life*6.3;
+  // Backtraces are in world metres and reproject into the previous window.
+  vec2 old = (p-flow*uRect.w-uOld.xy)/uOld.z+0.5;
+  vec2 immobile = (p-uOld.xy)/uOld.z+0.5;
+  vec2 aperture = step(vec2(0.001),old)*step(old,vec2(0.999));
+  vec2 onMap = step(vec2(0.001),immobile)*step(immobile,vec2(0.999));
+  vec2 last = texture(uPrev,old).rg*uOld.w*aperture.x*aperture.y;
+  float lastWet = texture(uPrev,immobile).b*uOld.w*onMap.x*onMap.y;
+  vec2 ahead = surge.yz; // convergence strengthens the broad films at the toe of the crest
+  float squeeze = smoothstep(0.27,1.4,max(0.0,-dot(ahead,dir)));
+  float breaking = twBreakPattern(p,dir);
+  float patches = smoothstep(0.31,0.70,noise.r);
+  float crest = masks.x*smoothstep(0.01,0.93,uOceanLook.x)*breaking*patches;
+  float coast = (1.0-smoothstep(4.0,29.0,map.g))*life*wet;
+  float impact = squeeze*life*smoothstep(0.25,0.72,surface.z)*patches;
+  float dense = (crest*0.44+impact*0.10+coast*0.23)*wet;
+  float thin = crest*0.22+dense*0.43+impact*0.17;
+  for (int i=0;i<6;i++) {
+    vec4 d = uDeposits[i]; vec2 off = p-d.xy;
+    thin += d.z*exp(-dot(off,off)/max(d.w*d.w,1.0));
+  }
+  float ts = uRect.w;
+  float decay = max(uOceanLook.y,0.28);
+  last *= exp(-ts*vec2(0.17,0.42)/decay);
+  last = max(last-ts*vec2(0.014,0.026),0.0);
+  float film = 1.0-(1.0-last.r)*exp(-ts*(thin*4.4+last.g*0.31));
+  float white = 1.0-(1.0-last.g)*exp(-ts*dense*5.1);
+  float damp = max(lastWet*exp(-ts/17.0)-ts*0.015, wet*onLand*smoothstep(0.02,2.5,level)*(0.49+0.51*noise.g));
+  vec3 value = clamp(vec3(vec2(film,white)*(1.0-onLand*(1.0-wet)),damp),0.0,1.0);
+  float rounding = twHash22(gl_FragCoord.xy + floor(uTime*137.0)).x;
+  o = vec4(floor(value*255.0+rounding)/255.0,1.0);
+}
+`;
+    TW.foam = {
+      reset() { resetPending = true; deposits = 0; stamps.fill(0); },
+      stamp(x, z, strength, radius) {
+        if (!TW.state.tsunami.count) return;
+        let i=4*deposits;
+        if (deposits < 6) deposits++;
+        else {
+          i=0;
+          for (let j=4;j<stamps.length;j+=4) if (stamps[j+2]<stamps[i+2]) i=j;
+          if (strength <= stamps[i+2]) return;
+        }
+        stamps[i]=x; stamps[i+1]=z; stamps[i+2]=strength; stamps[i+3]=radius;
+      },
+      step(dt) {
+        const ts = TW.state.tsunami, gl = TW.gl, q = TW.quality.level;
+        if (resetPending) {
+          resetPending = false; elapsed = remaining = 0; valid = false;
+        }
+        if (TW.state.phase === 'paused' || q === 0 || ts.mode === 'classic' || (!ts.count && remaining <= 0)) return;
+        elapsed += dt;
+        if (elapsed < interval) return;
+        const t = Math.min(elapsed, 0.16);
+        elapsed = 0;
+        remaining = ts.count ? 64 : remaining - t;
+        program ||= TW.glx.program(TW.glsl.fsvs, FS, 'ocean-foam-advection');
+        if (!program.ok) return;
+        const size = q >= 2 ? 448 : 224;
+        if (!read) read = TW.glx.target(size,size,{hdr:false});
+        if (!write) write = TW.glx.target(size,size,{hdr:false});
+        if (write.w !== size) write.resize(size,size);
+        const texel = span/size, camera = TW.state.cam.pos;
+        const x = Math.round(camera[0]/texel)*texel, z = Math.round(camera[2]/texel)*texel;
+        gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
+        write.bind();
+        program.use().setTex('uPrev',0,read.tex).set4f('uRect',x,z,span,t).set4f('uOld',cx,cz,span,valid?1:0);
+        gl.uniform4fv(program.loc('uDeposits[0]'),stamps);
+        TW.glx.drawFS();
+        gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE);
+        const previous = read; read = write; write = previous;
+        cx=x; cz=z; valid=true; deposits=0; stamps.fill(0);
+      },
+      bind(program) {
+        if (valid && remaining > 0 && TW.quality.level > 0) program.setTex('uLifeMap',8,read.tex).set4f('uLifeRect',cx,cz,1/span,1);
+        else program.set4f('uLifeRect',0,0,0,0);
+      },
+      get target() { return valid && remaining > 0 ? read : null; }
+    };
+    TW.on('restart', TW.foam.reset);
+    TW.on('tsunamiImpact', (d) => TW.foam.stamp(d.x,d.z,d.strength,8.5));
   })();
 
   // ===== 30-world.js =====
@@ -2367,6 +3199,16 @@ void main(){
     // ---------------------------------------------------------------------------
     // World map texture data: R height, G distance to shore (water), B biome noise
     // ---------------------------------------------------------------------------
+    let waveHeights = null;
+    function waveTerrain(x, z) {
+      if (!waveHeights) return heightAt(x, z);
+      const a = clamp((x + HALF) * MAPN / SIZE - 0.5, 0, MAPN - 1.001);
+      const b = clamp((z + HALF) * MAPN / SIZE - 0.5, 0, MAPN - 1.001);
+      const i = Math.floor(a), j = Math.floor(b), k = j * MAPN + i;
+      return lerp(lerp(waveHeights[k], waveHeights[k + 1], a - i),
+        lerp(waveHeights[k + MAPN], waveHeights[k + MAPN + 1], a - i), b - j);
+    }
+    world.waveTerrain = waveTerrain;
     function buildMap() {
       const N = MAPN, ts = SIZE / N, M = new Float32Array(N * N * 4), D = new Float32Array(N * N);
       for (let j = 0, k = 0; j < N; j++) { const z = (j + 0.5) * ts - HALF; for (let i = 0; i < N; i++, k++) { const h = heightAt((i + 0.5) * ts - HALF, z); M[k * 4] = h; D[k] = h > 0 ? 0 : 1e4; } }
@@ -3109,6 +3951,7 @@ void main(){ vP = aPos; vN = aNrm; vC = aCol; vBed = aBed; gl_Position = uViewPr
     const FS_TERRAIN = `#include <noise>
 #include <light>
 #include <fog>
+#include <foamread>
 ` + W_LIGHT + `in vec3 vP; in vec3 vN; in vec4 vC; in vec2 vBed; out vec4 o;
 void main(){
   vec3 Ns = normalize(vN);
@@ -3214,6 +4057,7 @@ void main(){
   // --- the tide line: black wet rock and weed, with a salt-and-barnacle stain above it
   float run = 0.2 + 1.3*nT.g + (0.15 + 0.2*uStorm)*sin(uTime*0.6 + vP.x*0.06 + vP.z*0.045) + (n2.r - 0.5)*0.5;   // top of the damp zone, 0.2-1.5 m
   float wet = 1.0 - smoothstep(run*0.35, run + 0.25, y);
+  wet = max(wet, twLife(vP.xz).b*(0.66+0.34*n2.g));
   float stain = smoothstep(run*0.5, run + 0.2, y)*(1.0 - smoothstep(run + 0.9, run + 2.4 + nT.r*1.6, y))*(1.0 - sand);
   albedo = mix(albedo, mix(vec3(0.20, 0.20, 0.18), vec3(0.34, 0.33, 0.30), n2.g), stain*(0.30 + 0.45*n2.b));          // barnacle / salt stain
   float weed = (1.0 - smoothstep(run*0.4, run + 0.5, y))*(1.0 - sand);
@@ -3635,6 +4479,8 @@ void main(){
       const gen = generate();
       beaconIsles = gen.BI; heartIdx = Math.max(0, world.beacons.findIndex((b) => b.isHeart));
       const mapData = buildMap();
+      waveHeights = new Float32Array(MAPN * MAPN);
+      for (let i = 0; i < waveHeights.length; i++) waveHeights[i] = mapData[i * 4];
       world.mapTex = glx.texture({ w: MAPN, h: MAPN, data: mapData, internal: 'RGBA16F', format: 'RGBA', type: 'FLOAT', filter: 'LINEAR', wrap: 'CLAMP_TO_EDGE' });
       gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, world.mapTex); gl.activeTexture(gl.TEXTURE0);
       const q = TW.quality ? TW.quality.level : 1;
@@ -3683,10 +4529,13 @@ void main(){
         const open = !b.isHeart || heartOpen || lit > 0.01 || prog > 0.01;
         ringU[i * 4] = open ? 0.5 : 0.4; ringU[i * 4 + 1] = open ? 1 : 0; ringU[i * 4 + 2] = prog; ringU[i * 4 + 3] = lit;
       }
-      // storm-glass floats: re-read the taken flags every frame, re-upload only on change
-      const F = world.floats; let sig = '';
-      for (let i = 0; i < nFloat; i++) sig += F[i] && !F[i].taken ? '1' : '0';
-      if (sig !== floatSig) {
+      // Storm-glass moves with the surge. Refresh its existing instance buffers only on change.
+      const F = world.floats; let sig = '', moved = false;
+      for (let i = 0; i < nFloat; i++) {
+        sig += F[i] && !F[i].taken ? '1' : '0';
+        if (F[i] && !F[i].taken && (Math.abs(F[i].x - floatInst[i * 4]) > 0.02 || Math.abs(F[i].z - floatInst[i * 4 + 1]) > 0.02)) moved = true;
+      }
+      if (sig !== floatSig || moved) {
         floatSig = sig;
         for (let i = 0; i < nFloat; i++) { const f = F[i] || { x: 0, z: 0, taken: true }; floatInst[i * 4] = f.x; floatInst[i * 4 + 1] = f.z; floatInst[i * 4 + 2] = TW.hash2(i, 7, 3); floatInst[i * 4 + 3] = f.taken ? 0 : 1; }
         mFloat.update(3, floatInst); mFloatGlow.update(1, floatInst);
@@ -3707,7 +4556,9 @@ void main(){
       if (!ready) return;
       const gl = TW.gl;
       heartState();
-      progT.use().setTex('uShadowMap', 5, shadowTex).set1f('uHeartIdx', heartIdx).set1f('uDbg', world._dbg === 1 ? 1 : 0); gl.uniform4f(progT.loc('uHeartK'), heartK[0], heartK[1], heartK[2], heartK[3]); mTerrain.draw();
+      progT.use().setTex('uShadowMap', 5, shadowTex).set1f('uHeartIdx', heartIdx).set1f('uDbg', world._dbg === 1 ? 1 : 0);
+      TW.foam.bind(progT);
+      gl.uniform4f(progT.loc('uHeartK'), heartK[0], heartK[1], heartK[2], heartK[3]); mTerrain.draw();
       progP.use().setTex('uShadowMap', 5, shadowTex).set1f('uHeartIdx', heartIdx).set1f('uDbg', world._dbg === 2 ? 1 : 0); gl.uniform4f(progP.loc('uHeartK'), heartK[0], heartK[1], heartK[2], heartK[3]); mProps.draw();
       gl.activeTexture(gl.TEXTURE0);
       progB.use(); gl.uniform4fv(progB.loc('uRing'), ringU); mBuoy.draw(nRing);
@@ -3720,6 +4571,7 @@ void main(){
     function drawGlows() {
       if (!ready) return;
       const gl = TW.gl, S = TW.state;
+      if (S.tsunami.mode !== 'classic' && S.tsunami.waterDepth > 0.08) return;
       gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
       gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.depthMask(false); gl.disable(gl.CULL_FACE);
       if ((!hideFloats || TW.state.frame <= 2) && floatSig.indexOf('1') >= 0) { progFG.use(); mFloatGlow.draw(nFloat); }
@@ -4422,6 +5274,12 @@ void main(){
   } else {
     emis = vCol.rgb*(0.4 + uLamp.y)*2.2; alb = vec3(0.0);
   }
+  if (uOceanVolume.w > 0.015 && (mt == 0 || mt == 1 || mt == 7)) {
+    float wash = smoothstep(0.12,0.81, uOceanVolume.w)*(1.0-smoothstep(0.36,0.86,vL.y));
+    float streak = smoothstep(0.31,0.73,twTexNoise(vec2(vL.z*0.31,vL.y*0.93+uTime*0.22)).g);
+    alb *= 1.0-wash*(0.24+0.14*streak);
+    rough = mix(rough,0.13,wash*(0.73+0.27*streak)); spec += wash*0.37;
+  }
   vec3 Ln = normalize(uLantern.xyz - vP);
   vec3 E = twIrradiance(vP, N) - twLanternAt(vP)*twWrap(dot(N, Ln), 0.45);        // shared lighting without its flat lantern wash
   vec3 lan = lanternLight(vP, N, 0.18)*lanOcc;
@@ -4751,7 +5609,7 @@ void main(){ gl_Position = uViewProj*(uModel*vec4(aPos, 1.0)); }`;
       }
 
       // depth-only deck cap so the ocean (drawn next) cannot show inside the hull
-      if (capProg.ok) {
+      if (capProg.ok && (S.tsunami.mode === 'classic' || S.tsunami.waterView === 'above' || S.tsunami.waterDepth < -0.06)) {
         gl.colorMask(false, false, false, false);
         gl.disable(gl.CULL_FACE);
         capProg.use();
@@ -4892,6 +5750,15 @@ void main(){
   vec3 P = aI0.xyz; float size = aI0.w; float life = aI1.x; float type = aI1.y;
   vec3 camR = vec3(uView[0][0], uView[1][0], uView[2][0]);
   vec3 camU = vec3(uView[0][1], uView[1][1], uView[2][1]);
+  if (type > 5.5) {
+    vec3 pos = P + size*(camR*aCorner.x + camU*aCorner.y);
+    float alpha = uOceanVolume.y*smoothstep(0.0,0.13,life)*(1.0-smoothstep(0.51,1.0,life));
+    alpha *= 1.0-smoothstep(3.0,24.0,distance(P,uCamPos.xyz));
+    vec3 color = vec3(0.14,0.26,0.30) + twLanternAt(P)*0.08 + uSunColor.rgb*0.04;
+    vCol = vec4(twFog(color,P),alpha); vC = aCorner; vK=vec3(type,life,aI1.z);
+    gl_Position = uViewProj*vec4(pos,1.0);
+    return;
+  }
   vec3 camF = cross(camU, camR);
   vec3 a1 = camR, a2 = camU; float stretch = 1.0;
   bool lit = type < 1.5 || type > 4.5;
@@ -4934,22 +5801,40 @@ void main(){
     col *= 1.0 - fogA;
     a = 1.0;
   }
+  float submerge = max(uOceanVolume.y,smoothstep(0.0,0.36,uOceanVolume.x));
+  col *= 1.0-submerge;
+  a *= 1.0-submerge;
   vCol = vec4(col, a); vC = aCorner; vK = vec3(type, life, aI1.z);
   gl_Position = uViewProj*vec4(pos, 1.0);
 }`;
     const PART_FS = `
+#include <env>
 #include <noise>
 in vec2 vC; in vec4 vCol; in vec3 vK; out vec4 o;
+uniform bool uSoftSpray;
+uniform sampler2D uSprayDepth;
+float viewDepth(float z) { return uProj[3][2]/(2.0*z-1.0+uProj[2][2]); }
 void main(){
   float r = length(vC);
-  if (vK.x < 1.5) {                       // water droplets: small, crisp, bright-cored
+  if (vK.x > 5.5) {
+    float shell = smoothstep(0.48,0.81,r)*(1.0-smoothstep(0.88,1.0,r));
+    float dotK = (1.0-smoothstep(0.18,0.42,r))*0.5;
+    float a = vCol.a*(vK.x < 6.5 ? shell*0.72 : dotK);
+    o = vec4(vCol.rgb*a,a);
+  } else if (vK.x < 1.5) {                       // water droplets: small, crisp, bright-cored
     float a = smoothstep(1.0, 0.55, r)*vCol.a;
     o = vec4(vCol.rgb*(a*(0.75 + 0.5*smoothstep(0.7, 0.0, r))), a);
   } else if (vK.x > 4.5) {                // spindrift: a thin torn veil
-    float n = twTexNoise(vC*vec2(1.3, 0.22) + vK.z*vec2(3.1, 7.7) + vec2(vK.y*0.3, 0.0)).r;
-    float body = (1.0 - vC.y*vC.y)*smoothstep(1.0, 0.3, abs(vC.x));
-    float a = body*body*smoothstep(0.36 + 0.3*vK.y, 0.66 + 0.25*vK.y, n + 0.2*body)*vCol.a;
-    o = vec4(vCol.rgb*a, a);
+    vec2 uv = vC*vec2(1.9,0.38)+vK.z*vec2(3.1,7.7)+vec2(vK.y*0.28,0.0);
+    float n = twTexNoise(uv).r;
+    float body = (1.0-vC.y*vC.y)*smoothstep(1.0,0.28,abs(vC.x));
+    float a = body*body*smoothstep(0.36+0.3*vK.y,0.66+0.25*vK.y,n+0.18*body)*vCol.a;
+    if (uSoftSpray) {
+      float fine = twTexNoise(uv*2.7+0.47).g;
+      float sceneZ = viewDepth(texture(uSprayDepth,gl_FragCoord.xy*uScreen.zw).r);
+      a *= smoothstep(0.01,2.7,sceneZ-viewDepth(gl_FragCoord.z))*(0.46+0.46*fine);
+    }
+    o = vec4(vCol.rgb*a,a);
   } else if (vK.x < 3.5) {
     float g = exp(-r*r*7.0)*0.55 + exp(-r*r*60.0)*2.0;
     g *= smoothstep(1.0, 0.7, r);
@@ -5143,7 +6028,14 @@ void main(){
 
     // ---------------------------------------------------------------- particle pool
     const rainTravel = [0, 0, 0], mistDrift = [0, 0];
-    const TYPES = { spray: 0, splash: 1, ember: 2, kindle: 3, sparkle: 4, spindrift: 5 };
+    function crestBreak(x,z,dx,dz,time) {
+      const across = x*dz-z*dx;
+      const a = Math.sin(across*0.033+time*0.32);
+      const b = Math.sin(across*0.091-time*0.48+a*1.2);
+      return TW.smoothstep(-0.12,0.76,a*0.66+b*0.34);
+    }
+
+    const TYPES = { spray: 0, splash: 1, ember: 2, kindle: 3, sparkle: 4, spindrift: 5, bubble: 6, plankton: 7 };
     //            n, spread, up, size0, size1, life0, life1, gravity, drag, windFactor
     const TDEF = [
       [6, 2.2, 2.6, 0.016, 0.042, 0.5, 1.0, -8.5, 0.7, 0.30],
@@ -5152,8 +6044,10 @@ void main(){
       [1, 0.6, 1.2, 0.04, 0.08, 2.2, 3.2, 0.3, 1.0, 0.2],
       [30, 2.4, 2.2, 0.10, 0.24, 0.6, 1.4, -1.5, 2.0, 0.1],
       [4, 2.4, 0.35, 0.06, 0.14, 1.0, 2.1, -0.45, 0.9, 0.9],
+      [1, 0.10, 0.55, 0.018, 0.076, 0.6, 1.7, 0.16, 1.9, 0.0],
+      [1, 0.14, 0.06, 0.029, 0.075, 1.1, 2.8, 0.04, 0.75, 0.025],
     ];
-    let MAXP = 900;
+    const particleLimits = [400, 1500, 2400, 3000];
     const PT = { n: 0 };
     const defOpts = {};
     const io = { n: 0, vx: 0, vy: 0, vz: 0, spread: -1, up: -1, size: -1, life: -1, tx: 0, ty: 0, tz: 0, target: false };  // reusable opts for internal emits
@@ -5169,7 +6063,7 @@ void main(){
       const bvx = o.vx || 0, bvy = o.vy || 0, bvz = o.vz || 0;
       const hasT = !!(o.target || (o.tx !== undefined && o !== io && o.ty !== undefined));
       for (let i = 0; i < n; i++) {
-        if (PT.n >= MAXP) return;
+        if (PT.n >= particleLimits[TW.quality.level]) return;
         const k = PT.n++;
         // random direction in the unit ball
         let rx = rnd() * 2 - 1, ry = rnd() * 2 - 1, rz = rnd() * 2 - 1;
@@ -5218,6 +6112,11 @@ void main(){
         }
         PT.vx[i] = vx; PT.vy[i] = vy; PT.vz[i] = vz;
         PT.x[i] += vx * dt; PT.y[i] += vy * dt; PT.z[i] += vz * dt;
+        if (ty === 1 && vy < -1.4 && S.tsunami.count && ((i+S.frame)&7) === 0 &&
+            PT.y[i] <= TW.env.seaHeight(PT.x[i],PT.z[i])) {
+          TW.foam.stamp(PT.x[i],PT.z[i],Math.min(0.75,-vy*0.085),5);
+          PT.life[i]=1;
+        }
         d[o] = PT.x[i]; d[o + 1] = PT.y[i]; d[o + 2] = PT.z[i]; d[o + 3] = PT.size[i];
         d[o + 4] = life; d[o + 5] = ty; d[o + 6] = PT.seed[i]; d[o + 7] = 0;
         d[o + 8] = vx; d[o + 9] = vy; d[o + 10] = vz; d[o + 11] = 0;
@@ -5304,7 +6203,7 @@ void main(){
     function init() {
       gl = TW.gl;
       rnd = TW.rng((TW.seed ^ 0x5f3759df) >>> 0);
-      const q = TW.quality ? TW.quality.level : 1;
+      const q = Math.min(2, TW.quality.level);
       const quad = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
 
       rainProg = TW.glx.program(RAIN_VS, RAIN_FS, 'fx-rain');
@@ -5322,10 +6221,10 @@ void main(){
       for (let i = 0; i < rainCount; i++) { rainMesh.data[i * 4] = rr(); rainMesh.data[i * 4 + 1] = rr(); rainMesh.data[i * 4 + 2] = rr(); rainMesh.data[i * 4 + 3] = i / rainCount; }
       rainMesh.upload(rainCount);
 
-      MAXP = [400, 1500, 2400][q] || 1500;
-      partMesh = instMesh(quad, 2, 12, [{ loc: 4, size: 4, off: 0 }, { loc: 5, size: 4, off: 4 }, { loc: 6, size: 4, off: 8 }], MAXP, gl.DYNAMIC_DRAW);
-      ['x', 'y', 'z', 'vx', 'vy', 'vz', 'life', 'inv', 'size', 'seed', 'tx', 'ty', 'tz'].forEach((k) => { PT[k] = new Float32Array(MAXP); });
-      PT.type = new Uint8Array(MAXP); PT.tg = new Uint8Array(MAXP);
+      const capacity = particleLimits[3];
+      partMesh = instMesh(quad, 2, 12, [{ loc: 4, size: 4, off: 0 }, { loc: 5, size: 4, off: 4 }, { loc: 6, size: 4, off: 8 }], capacity, gl.DYNAMIC_DRAW);
+      ['x', 'y', 'z', 'vx', 'vy', 'vz', 'life', 'inv', 'size', 'seed', 'tx', 'ty', 'tz'].forEach((k) => { PT[k] = new Float32Array(capacity); });
+      PT.type = new Uint8Array(capacity); PT.tg = new Uint8Array(capacity);
 
       boltMesh = instMesh(new Float32Array([0, -1, 1, -1, 0, 1, 1, 1]), 2, 8, [{ loc: 4, size: 4, off: 0 }, { loc: 5, size: 4, off: 4 }], MAXSEG, gl.DYNAMIC_DRAW);
 
@@ -5381,7 +6280,7 @@ void main(){
         resetIO(); io.n = Math.round(30 + 40 * s); io.up = 1.6; io.spread = 2.4; io.vx = bt.vx * 0.6; io.vz = bt.vz * 0.6; emit(0, x, bt.y + 0.4, z, io);
       });
       TW.on('respawn', () => { st.have = false; });
-      TW.on('restart', () => { st.have = false; PT.n = 0; boltS.age = 9; for (let i = 0; i < kind.length; i++) kind[i].active = false; thr.idx = -1; });
+      TW.on('restart', () => { st.have = false; PT.n = 0; crestAcc = 0; boltS.age = 9; for (let i = 0; i < kind.length; i++) kind[i].active = false; thr.idx = -1; });
       ready = true;
     }
 
@@ -5392,14 +6291,68 @@ void main(){
     const hk = [0, 0, 0, -1, 0];   // Heartlight light front for the rain shaders: x, y, z, radius, gold strength
     const DBG_BOLT = TW.qf('testbolt', 0);   // look-dev: ?testbolt=N keeps a bolt standing in view (use with flash=1)
     const wv = { x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0 };
+    const crestWater = TW.tsunami.makeSample();
+    let crestAcc = 0, bubbles = 0;
+    const daylightRain = (S) => S.tsunami.mode === 'sandbox' && S.heart.t < 0
+      ? 1 : 1 - TW.smoothstep(0.1, 0.8, S.dawn);
+
+    function surgeSpray(dt, S) {
+      const ts = S.tsunami;
+      if (!ts.count) return;
+      const quality = TW.quality.level;
+      crestAcc = Math.min(8, crestAcc + dt * TW.tsunami.settings.spray * (quality === 0 ? 19 : quality === 3 ? 60 : 36));
+      while (crestAcc >= 1 && PT.n < particleLimits[quality] * 0.83) {
+        crestAcc--;
+        const p = ts.packets[Math.floor(rnd() * ts.count)];
+        if (p.envelope < 0.18) continue;
+        const cam = S.cam.pos;
+        const a = ((p.dz * cam[0] - p.dx * cam[2] - p.cross) + (rnd() - 0.5) * 1000) / p.span;
+        if (Math.abs(a) > 1.3) continue;
+        const cross = p.cross + a * p.span;
+        const along = p.front + p.width * (TW.tsunami.bend(a,p.seed) + 0.24*rnd()**2);
+        const x = p.dx * along + p.dz * cross, z = p.dz * along - p.dx * cross;
+        if (Math.hypot(x - cam[0], z - cam[2]) > 910) continue;
+        const w = TW.tsunami.sample(x, z, crestWater);
+        if (w.crest + w.foam < 0.19 || TW.world.heightAt(x, z) > w.y) continue;
+        const surf = TW.env.seaHeight(x, z, wv);
+        const cliff = w.shoal > 0.2 &&
+          TW.world.heightAt(x + p.dx * 14, z + p.dz * 14) > Math.max(1.3, surf - 7);
+        const wind = S.wind.speed * (1 + S.wind.gust);
+        const activity = crestBreak(x,z,p.dx,p.dz,S.time);
+        if (!cliff && (activity < 0.39 || rnd() > activity*TW.tsunami.settings.breaking)) continue;
+        resetIO(); io.n = cliff && quality > 1 ? 2 : 1;
+        io.size = (1.5+Math.sqrt(p.height)*0.35)*(0.75+0.48*rnd());
+        io.life = 0.86+w.crest*0.55;
+        io.vx = w.vx*0.47+S.wind.dirX*wind*0.79; io.vz = w.vz*0.47+S.wind.dirZ*wind*0.79;
+        io.spread = cliff ? 4.2 : 1.5; io.up = 1.3+w.foam*3.1+(cliff ? 6.5 : 0);
+        emit('spindrift',x,surf+0.32+rnd()*0.8,z,io);
+        if (quality >= 2 && w.foam > 0.24 && Math.hypot(x - cam[0], z - cam[2]) < 160) {
+          resetIO(); io.n = 5; io.size = 2.0; io.life = 1.4; io.spread = 4.0; io.up = 2.5 + w.foam * 6.0;
+          io.vx = w.vx * 0.82; io.vz = w.vz * 0.82;
+          emit('spray', x, surf + 0.36, z, io);
+        }
+      }
+    }
 
     function update(dt) {
       if (!ready) return;
       const S = TW.state, bt = S.boat;
       if (S.phase === 'paused' || !(dt > 0)) return;
       if (dt > 0.05) dt = 0.05;
+      surgeSpray(dt, S);
+      if (S.tsunami.submerged > 0.18 && PT.n < particleLimits[TW.quality.level]*0.76) {
+        bubbles += dt*(13 + TW.quality.level*8)*S.tsunami.submerged;
+        const p = S.cam.pos;
+        while (bubbles >= 1) {
+          bubbles--;
+          const x = p[0]+(rnd()-0.5)*17, z = p[2]+(rnd()-0.5)*17;
+          const y = Math.min(p[1]+(rnd()-0.74)*7,TW.env.seaHeight(x,z,wv)-0.65);
+          resetIO(); io.n=1; io.vx=S.wind.dirX*0.35; io.vz=S.wind.dirZ*0.35;
+          emit(rnd() > 0.44 ? 'bubble' : 'plankton',x,y,z,io);
+        }
+      }
       {
-        const S0 = TW.state, ws0 = S0.wind.speed * (1 + S0.wind.gust), rn0 = TW.saturate(S0.rain) * (1 - TW.smoothstep(0.1, 0.8, S0.dawn));
+        const S0 = TW.state, ws0 = S0.wind.speed * (1 + S0.wind.gust), rn0 = TW.saturate(S0.rain) * daylightRain(S0);
         const hq = 1;   // (the held breath no longer slows the rain: slowed drops read as stars)
         rainTravel[0] += S0.wind.dirX * ws0 * 0.62 * dt * hq; rainTravel[1] -= (8.5 + 3 * rn0) * dt * hq; rainTravel[2] += S0.wind.dirZ * ws0 * 0.62 * dt * hq;
         mistDrift[0] += S0.wind.dirX * ws0 * 0.5 * dt; mistDrift[1] += S0.wind.dirZ * ws0 * 0.5 * dt;
@@ -5407,6 +6360,12 @@ void main(){
       }
       const fwdx = Math.sin(bt.heading), fwdz = Math.cos(bt.heading), prtx = fwdz, prtz = -fwdx;   // port = local +X
       TW.boatMatrix(bm);
+      if (S.tsunami.flood > 0.12 && rnd() < dt * (8 + 30 * S.tsunami.flood)) {
+        const rail = bt.roll < 0 ? -1 : 1;
+        const x = bt.x + prtx * rail, z = bt.z + prtz * rail;
+        resetIO(); io.n = 5; io.vx = -prtx * rail * 4.8; io.vz = -prtz * rail * 4.8; io.up = 2.5;
+        emit('spray', x, Math.max(bt.y + 0.42, TW.env.seaHeight(x, z, wv)), z, io);
+      }
 
       // ---- wake
       const spd = Math.abs(bt.speed), s01 = TW.saturate(spd / 9);
@@ -5604,7 +6563,7 @@ void main(){
 
       // rain curtains in the mid-distance
       // in the held breath the weather must still read as heavy: keep a floor under the rain while the game thins it
-      const rainAmt = Math.max(TW.saturate(S.rain), 0.65 * hushD) * (1 - TW.smoothstep(0.1, 0.8, S.dawn));
+      const rainAmt = Math.max(TW.saturate(S.rain), 0.65 * hushD) * daylightRain(S)*(1-S.tsunami.submerged*0.95);
       if (mistProg.ok && rainAmt > 0.03) {
         const ws = S.wind.speed * (1 + S.wind.gust);
         const fx = S.wind.dirX * ws * 0.62, fy = -(8.5 + 3 * rainAmt), fz = S.wind.dirZ * ws * 0.62, fl = Math.hypot(fx, fy, fz) || 1;
@@ -5622,13 +6581,16 @@ void main(){
 
       // particles
       if (PT.n > 0 && partProg.ok) {
+        const soft = S.tsunami.count && TW.quality.level >= 1 && S.tsunami.waterView !== 'below'
+          ? TW.post.copyWaterScene(false) : null;
         partMesh.upload(PT.n);
-        partProg.use();
+        partProg.use().set1i('uSoftSpray',soft ? 1 : 0);
+        if (soft) partProg.setTex('uSprayDepth',10,soft.depthTex);
         partMesh.draw(PT.n);
       }
 
       // rain
-      const rain = Math.max(TW.saturate(S.rain), 0.65 * hushD) * (1 - TW.smoothstep(0.1, 0.8, S.dawn));
+      const rain = Math.max(TW.saturate(S.rain), 0.65 * hushD) * daylightRain(S)*(1-S.tsunami.submerged*0.95);
       if (rain > 0.01 && rainProg.ok) {
         const ws = S.wind.speed * (1 + S.wind.gust);
         const c = S.cam, dx = c.target[0] - c.pos[0], dy = c.target[1] - c.pos[1], dz = c.target[2] - c.pos[2], dl = Math.hypot(dx, dy, dz) || 1;
@@ -5652,7 +6614,12 @@ void main(){
         const lw = TW.env.lanternWorld, fl = 0.92 + 0.08 * Math.sin(S.time * 2.1) * Math.sin(S.time * 0.77);
         gl.blendFunc(gl.ONE, gl.ONE);
         haloProg.use();
-        const k = li * fl;
+        const marine = S.tsunami;
+        const underwater = marine.mode !== 'classic' && marine.waterDepth > 0.04;
+        const depth = underwater ? TW.env.seaHeight(lw[0],lw[2],wv)-lw[1] : 0;
+        const distance = underwater ? Math.hypot(lw[0]-S.cam.pos[0],lw[1]-S.cam.pos[1],lw[2]-S.cam.pos[2]) : 0;
+        const attenuation = underwater ? TW.smoothstep(-0.08,0.31,depth)*Math.exp(-distance*0.28) : 1;
+        const k = li*fl*attenuation;
         haloProg.set4f('uPosSize', lw[0], lw[1], lw[2], 0.34 + 0.10 * li);
         haloProg.set4f('uCol', 1.0 * k * 0.72, 0.52 * k * 0.72, 0.16 * k * 0.72, 0.22);
         quadMesh.draw();
@@ -5661,15 +6628,17 @@ void main(){
         haloProg.set4f('uCol', 1.0 * veil, 0.50 * veil, 0.17 * veil, 0.3);
         quadMesh.draw();
         // the flame is the game's emblem: a faint part of its glow carries through sailcloth and rigging
-        gl.disable(gl.DEPTH_TEST);
-        haloProg.set4f('uPosSize', lw[0], lw[1], lw[2], 0.5 + 0.12 * li);
-        haloProg.set4f('uCol', 1.0 * k * 0.11, 0.50 * k * 0.11, 0.15 * k * 0.11, 0.0);
-        quadMesh.draw();
-        gl.enable(gl.DEPTH_TEST);
+        if (!underwater) {
+          gl.disable(gl.DEPTH_TEST);
+          haloProg.set4f('uPosSize', lw[0], lw[1], lw[2], 0.5 + 0.12 * li);
+          haloProg.set4f('uCol', 1.0 * k * 0.11, 0.50 * k * 0.11, 0.15 * k * 0.11, 0.0);
+          quadMesh.draw();
+          gl.enable(gl.DEPTH_TEST);
+        }
       }
 
       // the kindling thread
-      if (thr.idx >= 0 && threadProg.ok) {
+      if (thr.idx >= 0 && threadProg.ok && S.tsunami.waterDepth < 0.08) {
         const b = TW.world && TW.world.beacons && TW.world.beacons[thr.idx];
         if (b) {
           const A = TW.env.lanternWorld, B = b.lamp, len = Math.hypot(B[0] - A[0], B[1] - A[1], B[2] - A[2]);
@@ -5726,6 +6695,7 @@ void main(){
 
     let gl = null, hdrOK = false;
     let scene = null, pre = null, tA = null, tB = null, paint = null;
+    let waterScene = null;
     const down = [], up = [];
     let bloomLevels = 0;
     let pPre = null, pTensor = null, pBlur = null, pFlow = null, pDown0 = null, pDown = null, pUp = null, pRays = null, rayT = null;
@@ -5972,6 +6942,7 @@ void main(){
 #include <noise>
 in vec2 vUV; out vec4 o;
 uniform sampler2D uScene; uniform sampler2D uBloom; uniform sampler2D uRays;
+uniform sampler2D uSceneDepth; uniform int uWaterDebug;
 uniform vec4 uRay;    // z = light-shaft gain (0 = off), w = ignition clamp 0..1 (edge treatment held back during the flash)
 #if PAINT
 uniform sampler2D uPaint; uniform sampler2D uFlow; uniform sampler2D uPre;
@@ -6043,9 +7014,22 @@ float strokes(vec2 p, vec2 t, float pn){
 #endif
 void main(){
   vec3 src = twSane(texture(uScene, vUV).rgb);
+  if (uWaterDebug == 13) {
+    float z = uProj[3][2]/(texture(uSceneDepth,vUV).r*2.0-1.0+uProj[2][2]);
+    o = vec4(vec3(clamp(log2(1.0+z)/12.0,0.0,1.0)),1.0);
+    return;
+  }
+  if (uWaterDebug > 0 && uWaterDebug != 16) {
+    o = vec4(pow(clamp(src,0.0,1.0),vec3(0.5)),1.0);
+    return;
+  }
   float pm = 0.0;
 #if PAINT
   pm = clamp(uP.z, 0.0, 1.0);
+  if (uWaterDebug == 16 && vUV.x < 0.5) {
+    o = vec4(grade(tonemap(src),uDawn),1.0);
+    return;
+  }
   vec4 fl = texture(uFlow, vUV);
   vec2 t; float A; twFlow(fl, vec2(0.085, 0.03), t, A);
   // painted edges: average the source a little ALONG the local edge (never across it), with the direction taken from
@@ -6105,6 +7089,11 @@ void main(){
   float Ls = dot(sb, LW), Lp = dot(pc, LW);
   float th = mix(1.6, 1.22, smoothstep(0.12, 0.7, Ls));
   float show = max(smoothstep(th, th*2.4, Ls/(Lp + 0.004)), smoothstep(1.5, 3.0, (Lp + 0.004)/(Ls + 0.004))*(1.0 - 0.8*uRay.w));
+  if (uTsunami.x > 0.0) {
+    float edge = smoothstep(0.08,0.39,fl.b);
+    float contrast = smoothstep(0.025,0.17,abs(Ls-Lp));
+    show = max(show,edge*contrast*(0.46+0.18*(1.0-fl.a)));
+  }
   // warm light on water / lit surfaces is never brushwork: it is taken smoothly from the render itself (a continuous
   // weight on the pixel's own colour, not a mask), so a warm gradient can not be cut into flat shapes by the filter
   float warmBright = smoothstep(0.30, 0.55, dot(es, LW))*smoothstep(0.03, 0.16, es.r - es.b);
@@ -6172,6 +7161,27 @@ void main(){
   g *= 1.0 + pm*((relief + marks)*airy - pool - dry);
 #endif
 
+  // A handful of refracting drops slide across the lens. Underwater scatter is applied before the fade.
+  if (uTsunami.z > 0.012) {
+    vec2 q = vUV*vec2(uCanvas.x/max(uCanvas.y, 1.0), 1.0)*6.0;
+    q.y += 0.26*uTime;
+    vec2 id = floor(q), h = twHash22(id + 7.2);
+    vec2 p = fract(q) - (0.24 + 0.52*h);
+    p.y *= 0.65;
+    float r = length(p), radius = (0.028 + h.x*0.13)*sqrt(uTsunami.z);
+    float drop = (1.0-smoothstep(radius*0.77, radius, r))*smoothstep(0.26, 0.82, h.y);
+    if (drop > 0.001) {
+      vec3 ref = grade(tonemap(twSane(texture(uScene, clamp(vUV - p*drop*0.13, 0.0, 1.0)).rgb)), uDawn);
+      float rim = smoothstep(radius*0.53, radius*0.84, r);
+      g = mix(g, ref*0.84 + vec3(0.036, 0.057, 0.069)*rim, drop*uTsunami.z*0.82);
+    }
+  }
+  if (uOceanVolume.y > 0.002) {
+    vec2 wobble = (textureLod(uNoiseTex,vUV*0.23+vec2(0.012,-0.009)*uTime,0.0).rg-0.5)
+      * (0.019*uOceanVolume.y);
+    vec3 blurred = grade(tonemap(twSane(texture(uScene,clamp(vUV+wobble,0.0,1.0)).rgb)),uDawn);
+    g = mix(g,blurred,uOceanVolume.y*0.26);
+  }
   // vignette, fade
   vec2 vc = (vUV - 0.5)*vec2(1.85, 2.05);
   g *= 1.0 - 0.10*uP.w*smoothstep(0.60, 1.40, length(vc));
@@ -6267,7 +7277,10 @@ void main(){
 
     function end() {
       const P = params, q = qLevel(), drawFS = TW.glx.drawFS;
-      const pm = TW.saturate(+P.painterly || 0), bl = Math.max(0, +P.bloom || 0);
+      const debug = TW.waterDebug.mode;
+      const normalPost = !debug || debug === TW.waterDebug.modes.painterly;
+      const pm = normalPost ? TW.saturate(+P.painterly || 0) : 0;
+      const bl = normalPost ? Math.max(0, +P.bloom || 0) : 0;
       const painted = pm > 0.001 && pPre.ok && pTensor.ok && pBlur.ok && pFlow.ok && kuwahara(q).ok;
       gl.disable(gl.DEPTH_TEST); gl.depthMask(false); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE); gl.colorMask(true, true, true, true);
 
@@ -6334,6 +7347,8 @@ void main(){
       gl.viewport(0, 0, TW.canvas.width, TW.canvas.height);
       let cp = composite(painted ? 1 : 0); if (!cp.ok && painted) cp = composite(0); cp.use();
       cp.setTex('uScene', 0, scene.tex).setTex('uBloom', 1, bloomTex || scene.tex);
+      cp.set1i('uWaterDebug', debug);
+      if (debug === TW.waterDebug.modes.depth) cp.setTex('uSceneDepth', 8, scene.depthTex);
       if (painted) cp.setTex('uPaint', 2, paint.tex).setTex('uFlow', 3, tA.tex).setTex('uPre', 4, pre.tex);
       cp.set4f('uP', +P.exposure || 0, bloomTex ? bl * (hdrOK ? 1 : 1.5) : 0, pm, P.vignette === undefined ? 1 : +P.vignette || 0);
       cp.set4f('uQ', +P.fade || 0, P.grade === undefined ? 1 : +P.grade || 0, TW.canvas.height / 720, scene.w / Math.max(1, TW.canvas.width));
@@ -6347,7 +7362,21 @@ void main(){
       gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
     }
 
-    const post = (TW.post = { init, resize, begin, end, scene: null, depthTex: null, params });
+    // Capture into a separate framebuffer so no pass reads an attached
+    // texture. Reuse the same allocation for refraction and spray depth.
+    function copyWaterScene(color) {
+      if (!scene) return null;
+      const w = scene.w, h = scene.h;
+      waterScene ||= TW.glx.target(w,h,{ hdr:scene.hdr,depth:'texture',filter:'NEAREST' });
+      waterScene.resize(w,h);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,scene.fbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,waterScene.fbo);
+      const mask = gl.DEPTH_BUFFER_BIT | (color ? gl.COLOR_BUFFER_BIT : 0);
+      gl.blitFramebuffer(0,0,w,h,0,0,w,h,mask,gl.NEAREST);
+      scene.bind();
+      return waterScene;
+    }
+    const post = (TW.post = { init, resize, begin, end, copyWaterScene, scene: null, depthTex: null, params });
   })();
 
   // ===== 60-audio.js =====
@@ -6650,7 +7679,8 @@ void main(){
         for (let i = 0; i < n; i++) { const x = (i / (n - 1)) * 2 - 1, a = Math.abs(x), y = a < 0.5 ? a : 0.5 + 0.42 * Math.tanh((a - 0.5) / 0.42); c[i] = x < 0 ? -y : y; }
         shaper.curve = c;
       }
-      chain(mix, comp, trim, muffle, dim, shaper, master);
+      const immersion = BQ('lowpass',20000,0.55);
+      chain(mix, comp, trim, immersion, muffle, dim, shaper, master);
       if (!opt.offline) master.connect(ctx.destination);
       const amb = G(0.8), ambLP = BQ('lowpass', 20000, 0.5), sfx = G(0.9), musIn = G(1), musLP = BQ('lowpass', 20000, 0.5), musDuck = G(1), musHush = G(1), mus = G(0.77);
       chain(amb, ambLP, mix); sfx.connect(mix); chain(musIn, musLP, musDuck, musHush, mus, mix);
@@ -6725,9 +7755,9 @@ void main(){
       // =========================================================================
       // AMBIENCE (persistent voices)
       // =========================================================================
-      const W = {}, SEA = {}, RAIN = {}, MAW = {}, KIN = {}, FL = {};
+      const W = {}, SEA = {}, RAIN = {}, MAW = {}, KIN = {}, FL = {}, SURGE = {};
       (function buildAmbience() {
-        const band = (srcName, rate, off, type, f, q, pan, out) => { const s = loopSrc(srcName, rate, off), flt = BQ(type, f, q), g = G(0), p = PAN(pan); chain(s, flt, g, p, out); return { f: flt, g, s }; };
+        const band = (srcName, rate, off, type, f, q, pan, out) => { const s = loopSrc(srcName, rate, off), flt = BQ(type, f, q), g = G(0), p = PAN(pan); chain(s, flt, g, p, out); return { f: flt, g, s, p }; };
         // wind: a broad body, three wandering resonances (the howl), and thin whistles in the rigging
         W.body = band('pink', 1, 0.3, 'bandpass', 260, 0.8, 0, bus.wind);
         W.howlA = band('pink', 0.9, 2.1, 'bandpass', 520, 7, -0.45, bus.wind);
@@ -6744,6 +7774,16 @@ void main(){
         { const pl = PAN(-0.6), pr = PAN(0.6); SEA.washL.g.connect(pl); SEA.washR.g.connect(pr); pl.connect(SEA.washHP); pr.connect(SEA.washHP); SEA.washHP.connect(bus.sea); }
         SEA.chuckle = band('white', 1, 1.7, 'bandpass', 900, 3, -0.1, bus.sea);
         SEA.bow = band('pink', 1.2, 2.9, 'bandpass', 1500, 0.7, 0.1, bus.sea);
+        SURGE.roar = band('brown', 0.66, 2.8, 'lowpass', 100, 0.84, 0, amb);
+        SURGE.roll = band('pink', 0.73, 4.8, 'bandpass', 440, 0.72, 0, amb);
+        SURGE.crest = band('white', 0.80, 0.55, 'bandpass', 1990, 0.62, 0, amb);
+        SURGE.deck = band('white', 0.87, 1.3, 'bandpass', 1150, 1.14, 0.16, amb);
+        SURGE.score = G(0);
+        for (const f of [55, 58.27]) {
+          const tone = OSC('triangle', f);
+          tone.connect(SURGE.score); tone.start();
+        }
+        SURGE.score.connect(bus.bass);
         // rain: hiss L/R, a mid roar, and the patter loop
         RAIN.hL = band('white', 1, 0.2, 'highpass', 3000, 0.6, -0.8, bus.rain);
         RAIN.hR = band('white', 1.07, 2.6, 'highpass', 3300, 0.6, 0.8, bus.rain);
@@ -6868,7 +7908,10 @@ void main(){
         // after ignition the beds come back clearly lower (the gale is breaking) and then follow the storm value.
         const ht = inp.heartT, broke = ht < 0 ? 1 : lerp(lerp(0.25, 0.65, sstep(0.5, 7, ht)), 1, sstep(25, 45, ht));
         drive('amb', amb.gain, 0.8 * (pz ? 0.3 : 1) * (title ? 0.32 : 1) * lerp(1, 0.063, hu) * broke, 0.14);
-        drive('alp', ambLP.frequency, 20000 * Math.pow(320 / 20000, hu), 0.1);
+        const ts = cur.S.tsunami;
+        const wet = ts ? ts.submerged : 0;
+        drive('ts.immersion',immersion.frequency,20000*Math.pow(390/20000,wet), wet > 0.5 ? 0.085 : 0.35);
+        drive('alp', ambLP.frequency, 20000 * Math.pow(320 / 20000, Math.max(hu, wet)), 0.1);
         drive('mhu', musHush.gain, lerp(1, 0.02, Math.pow(hu, 0.8)), 0.1);
         drive('mus', mus.gain, 0.77 * (0.62 + 0.38 * (1 - st)) * (title ? 1.5 : 1) * (pz ? 0.55 : 1), 0.5);
         drive('mlp', musLP.frequency, pz ? 650 : 20000 * Math.pow(500 / 20000, hu), pz ? 0.25 : 0.12);
@@ -6876,6 +7919,25 @@ void main(){
         if (PAD.lp) {
           drive('plp', PAD.lp.frequency, (600 + 900 * (1 - st) + 800 * dawn + 160 * nz(0.08, 22)) * (1 - 0.35 * sm.danger), 0.6);
           drive('dlp', PAD.dlp.frequency, 200 + 150 * nz(0.06, 23) + 120 * dawn, 0.6);
+        }
+        const front = ts && ts.next;
+        const swell = front ? (0.38 + 0.62 * sat(front.height / 105)) * (1 - sstep(30, 930, Math.max(0, front.distance))) : 0;
+        const risk = ts ? ts.danger : 0;
+        const deck = ts ? ts.flood : 0;
+        const enabled = title || pz ? 0 : 1;
+        drive('ts.roar', SURGE.roar.g.gain, enabled * 0.82 * swell, 0.38);
+        drive('ts.roll', SURGE.roll.g.gain, enabled * (0.58 * swell * swell * (0.65 + 0.35 * eL) + 0.12 * risk), 0.24);
+        drive('ts.rollf', SURGE.roll.f.frequency, 280 + 1220 * swell, 0.55);
+        const lip = enabled*swell*swell*(0.21+0.50*risk+0.12*nz(0.41,34))*(1-0.82*wet);
+        drive('ts.crest',SURGE.crest.g.gain,lip*0.34,0.29);
+        drive('ts.deck', SURGE.deck.g.gain, enabled * deck * 0.39, 0.11);
+        drive('ts.score', SURGE.score.gain, enabled * 0.13 * risk * risk, 0.6);
+        if (front && hasPan && cur.S.cam) {
+          const c = cur.S.cam, fx = c.target[0] - c.pos[0], fz = c.target[2] - c.pos[2];
+          const pan = clamp((front.dx * fz - front.dz * fx) / (Math.hypot(fx, fz) || 1), -0.85, 0.85);
+          drive('ts.pan1', SURGE.roar.p.pan, pan * 0.65, 0.22);
+          drive('ts.pan2', SURGE.roll.p.pan, pan, 0.22);
+          drive('ts.pan3', SURGE.crest.p.pan, pan*0.86, 0.28);
         }
         if (muffled && T - muffled > 10) recover(1.5);
       }
@@ -6948,6 +8010,15 @@ void main(){
         noiseShot({ buf: 'pink', t: t + 0.02, dur: 1.3 + k, type: 'lowpass', f0: 3200, f1: 600, hp: 200, g: 0.5 * k, atk: 0.05, pan: -0.5, send: 0.12 });
         noiseShot({ buf: 'pink', t: t + 0.07, dur: 1.4 + k, type: 'lowpass', f0: 2800, f1: 600, hp: 200, g: 0.45 * k, atk: 0.08, pan: 0.5, send: 0.12 });
         noiseShot({ buf: 'white', t: t + 0.12, dur: 1.3, type: 'highpass', f0: 3500, g: 0.11 * k, atk: 0.18, pan: rr(-0.4, 0.4) });   // spray falling back
+      }
+      function tsunamiImpact(strength) {
+        const t = ctx.currentTime, k = sat(strength || 0);
+        noiseShot({ buf: 'brown', t, dur: 2.6, f0: 310, f1: 82, g: 0.69*k, atk: 0.09, hold: 0.27, send: 0.15 });
+        noiseShot({ buf: 'pink', t: t + 0.18, dur: 1.8, f0: 1750, f1: 390, hp: 160, g: 0.59*k, atk: 0.11, send: 0.2 });
+        for (let i = 0; i < 3; i++) {
+          noiseShot({ buf: 'pink', t: t + i*0.10, dur: 0.14 + 0.06*i, type: 'bandpass',
+            f0: 510 + 270*i, f1: 250 + 90*i, q: 4, g: (0.42 - i*0.08)*k, atk: 0.014, pan: i*0.39 - 0.39 });
+        }
       }
       function gustSfx() {
         gustKick = 1;
@@ -7293,6 +8364,7 @@ void main(){
           case 'bump': bump(data.strength); break;
           case 'wreck': wreck(); break;
           case 'bigWave': bigWave(data.strength); break;
+          case 'tsunamiImpact': tsunamiImpact(data.strength); break;
           case 'gust': gustSfx(); break;
           case 'pickup': pickup(); break;
           case 'ui:click': click(); break;
@@ -7343,7 +8415,7 @@ void main(){
     // PUBLIC API
     // ===========================================================================
     let ctx = null, eng = null, failed = false, inited = false, errors = 0, suspendTimer = 0;
-    const EVENTS = ['start', 'beaconKindling', 'beaconLit', 'pickup', 'bump', 'wreck', 'lanternOut', 'respawn', 'lightning', 'gust', 'lanternLow', 'pause', 'resume', 'heartOpen', 'ending', 'restart', 'bigWave', 'ui:click'];
+    const EVENTS = ['start', 'beaconKindling', 'beaconLit', 'pickup', 'bump', 'wreck', 'lanternOut', 'respawn', 'lightning', 'gust', 'lanternLow', 'pause', 'resume', 'heartOpen', 'ending', 'restart', 'bigWave', 'tsunamiImpact', 'ui:click'];
     const fail = (e) => { errors++; if (errors < 4 && window.console) console.warn('[TW.audio]', e && e.message ? e.message : e); };
     const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
     function wake() { if (ctx && ctx.state !== 'running' && !A.muted && !hidden()) { try { const p = ctx.resume(); if (p && p.catch) p.catch(() => { }); } catch (e) { fail(e); } } }
@@ -7564,6 +8636,154 @@ void main(){
       titleYaw: 0, titleHeart: 1e9, titleSea: 0, endD: 90, endAL: 0, endAxis: 0, endYawC: 0, heroOff: 0.3, heroSide: 0, heroMag: 0.3, heroR: 15, byF: 0, slow: 0, fov: 55, kick: 0, endSweep: 0
     };
 
+    // The title and sandbox send commands here. The game owns the packet clock and all shared state.
+    const TS = TW.tsunami, cfg = TS.settings;
+    let tsRandom, waitForWave = 0, waveClock = 0, waveBurst = 0, waveDying = 0;
+    const localWave = TS.makeSample(), driftWave = TS.makeSample();
+    const texWave = TS.makeSample();
+
+    function setWaveStage(stage) {
+      if (S.tsunami.stage === stage) return;
+      S.tsunami.stage = stage;
+      TW.emit('tsunamiStage', TS.stages[stage]);
+    }
+
+    function resetWaves() {
+      const s = S.tsunami;
+      s.stage = s.count = s.elapsed = s.survived = s.danger = s.proximity = s.lens = s.submerged = s.waterDepth = s.flood = s.load = 0;
+      s.waterView = 'above';
+      s.next = null; s.data.fill(0); s.stamp = S.time;
+      waveClock = waveBurst = waveDying = 0;
+      waitForWave = 11;
+      tsRandom = TW.rng((TW.seed ^ 0x74696465) | 0);
+    }
+
+    function launchWaves(immediate = false) {
+      const s = S.tsunami, sandbox = s.mode === 'sandbox';
+      if (s.mode === 'classic' || s.count || WX.ended || S.phase !== 'sailing') return false;
+      const first = waveBurst === 0;
+      const level = TS.tiers[Math.min(waveBurst, TS.tiers.length - 1)];
+      const forced = TW.q.has('waveheight');
+      const height = sandbox || forced ? cfg.height : lerp(level.min, level.max, 0.45 + 0.44 * tsRandom());
+      const dir = sandbox ? cfg.direction * DEG : B.heading + PI + (tsRandom() - 0.5) * 0.62;
+      const waves = sandbox ? cfg.waves : Math.min(TS.MAX, 2 + Math.floor(waveBurst / 2));
+      waveBurst++; waveClock = 0; waveDying = 0;
+      s.count = waves;
+      for (let i = 0; i < waves; i++) {
+        const p = s.packets[i];
+        const a = dir + (i ? (tsRandom() - 0.5) * 0.22 : 0);
+        p.dx = Math.sin(a); p.dz = Math.cos(a);
+        p.cross = p.dz * B.x - p.dx * B.z + (i ? (tsRandom() - 0.5) * 90 : 0);
+        p.span = sandbox ? cfg.width : 665 + tsRandom() * 215;
+        p.height = clamp(height * (i ? (i === 1 ? 0.70 : 0.88) + tsRandom() * 0.23 : 1), 10, 150);
+        p.width = 34 + 0.64 * p.height;
+        p.speed = sandbox ? cfg.speed : clamp(24 + Math.sqrt(9.81 * p.height) * 0.22 + tsRandom() * 3, 25, 43);
+        p.seed = tsRandom() * 6.283;
+        p.draw = first || tsRandom() > 0.30 ? 0.095 + tsRandom() * 0.040 : 0;
+        p.delay = (immediate ? 1 : 7.5) + i * Math.max(13, (p.width * 3.75) / p.speed);
+        const lead = (immediate ? 450 : 625) + p.width * 1.15;
+        p.start = p.dx * B.x + p.dz * B.z - lead;
+        p.front = p.start; p.envelope = 0; p.distance = lead;
+        p.lifetime = lead / p.speed + (1750 + 3.2 * p.width) / p.speed;
+        p.passed = p.engaged = p.lost = false;
+      }
+      s.next = s.packets[0];
+      setWaveStage(1);
+      return true;
+    }
+
+    function updateWaves(dt) {
+      const s = S.tsunami;
+      if (s.mode === 'classic' || S.phase === 'title') return;
+      s.lens = damp(s.lens, 0, 0.48, dt);
+      s.load = damp(s.load, 0, 2.5, dt);
+      s.flood = Math.max(0, s.flood - dt * 0.15);
+      if (!s.count && !WX.ended && s.mode === 'tsunami' && (waitForWave -= dt) <= 0) launchWaves();
+      if (!s.count) {
+        s.proximity = damp(s.proximity, 0, 1.6, dt);
+        s.danger = damp(s.danger, 0, 2, dt);
+        return;
+      }
+      const stride = TS.MAX * 4;
+      let next = null, last = null, active = 0, drawback = 0, impact = 0;
+      waveClock += dt;
+      if (WX.ended) waveDying += dt;
+      s.elapsed = waveClock;
+      s.stamp = S.time;
+      for (let i = 0; i < s.count; i++) {
+        const p = s.packets[i], age = waveClock - p.delay, k = 4 * i;
+        const distanceTravelled = p.speed * age;
+        p.front = p.start + distanceTravelled;
+        p.envelope = smooth(0, 7, age) * (1 - smooth(p.lifetime - 16, p.lifetime, age)) * (1 - smooth(0, 12, waveDying));
+        p.distance = TS.distance(p, B.x, B.z);
+        const cross = (p.dz * B.x - p.dx * B.z - p.cross) / p.span;
+        const inPath = Math.abs(cross) < 1.17 && p.envelope > 0.3;
+        if (age < p.lifetime) active++;
+        if (p.distance < p.width * 0.74 && p.distance > -p.width * 1.22 && inPath) {
+          p.engaged = true;
+          if (resp.mode !== 0) p.lost = true;
+          impact = Math.max(impact, 0.06, 1 - smooth(0.3, 1.2, Math.abs(p.distance) / p.width));
+        }
+        if (!p.passed && (p.distance < -p.width * 1.22 || age >= p.lifetime)) {
+          p.passed = true;
+          if (p.engaged && !p.lost && resp.mode === 0 && !WX.ended) {
+            s.survived++;
+            TW.emit('tsunamiSurvived', s.survived);
+          }
+        }
+        if (!p.passed && (!next || p.distance / p.speed < next.distance / next.speed)) next = p;
+        if (p.engaged || p.passed) last = p;
+        if (p.draw && inPath && p.distance > p.width * 1.35 && p.distance < p.width * 3.2) drawback = 1;
+        s.data[k] = p.dx; s.data[k + 1] = p.dz; s.data[k + 2] = p.front; s.data[k + 3] = p.width;
+        s.data[stride + k] = p.cross; s.data[stride + k + 1] = p.span;
+        s.data[stride + k + 2] = p.height * p.envelope; s.data[stride + k + 3] = p.draw;
+        s.data[2 * stride + k] = p.seed; s.data[2 * stride + k + 1] = age > 0 ? p.speed : 0;
+      }
+      s.next = next;
+      const near = next ? (1 - smooth(45, 690, Math.max(0, next.distance))) : 0;
+      s.proximity = damp(s.proximity, near, 1.6, dt);
+      s.danger = damp(s.danger, next ? sat(near * (0.45 + next.height / 120) + 0.22 * impact) : 0, 2, dt);
+      if (!active || waveDying >= 12) {
+        s.count = 0; s.next = null; s.data.fill(0); waitForWave = 20 + 16 * tsRandom();
+        setWaveStage(0);
+        return;
+      }
+      if (impact > 0.04) setWaveStage(5);
+      else if (next) {
+        if (s.stage === 1 && next.draw && (drawback || waveClock >= next.delay + 2.5)) setWaveStage(2);
+        else if (s.stage < 3 && next.envelope >= 0.36) setWaveStage(3);
+        else if (s.stage >= 3 && next.distance < 350 && next.envelope > 0.4) setWaveStage(4);
+        else if (s.stage > 3) setWaveStage(3);
+      } else setWaveStage(last && last.distance > -last.width * 3 ? 6 : 7);
+
+      if (dt > 0 && W.floats) {
+        for (const f of W.floats) {
+          if (f.taken) continue;
+          const w = TS.sample(f.x, f.z, driftWave);
+          const x = f.x + w.vx * dt * 0.58, z = f.z + w.vz * dt * 0.58;
+          if ((x !== f.x || z !== f.z) && hyp(x, z) < 1280 && W.heightAt(x, z) < w.y - 1) { f.x = x; f.z = z; }
+        }
+      }
+    }
+
+    function selectMode(mode) {
+      if (!S || !['classic', 'tsunami', 'sandbox'].includes(mode)) return;
+      if (S.tsunami.mode === mode) return;
+      S.tsunami.mode = mode;
+      if (TW.ocean) TW.ocean.setShaderQuality(TW.quality.level);
+      toTitle();
+    }
+
+    function toTitle() {
+      if (!S) return;
+      S.phase = 'title';
+      resetRun();
+      CK.wTitle = 1; G.introFade = 0; hud.fade = 0;
+      if (TW.post) TW.post.params.fade = 0;
+      clearKeys();
+      TW.emit('restart');
+    }
+
     // ===========================================================================
     // INPUT
     // ===========================================================================
@@ -7571,6 +8791,7 @@ void main(){
 
     function onKeyDown(e) {
       if (e.ctrlKey || e.metaKey || e.altKey || !S) return;
+      if (e.target && e.target.matches && e.target.matches('input, select, textarea')) return;
       const c = e.code, ph = S.phase;
       const inPlay = ph === 'sailing' || ph === 'free' || ph === 'ending';
       if (USED[c] && inPlay) e.preventDefault();          // arrows / space would scroll the page
@@ -7777,6 +8998,17 @@ void main(){
       S.dawn = WX.ended ? es : 0;
       S.vortexStrength = WX.ended ? 1 - smooth(0, 20, WX.endT) : 1;
       S.tide = 0;
+      if (!WX.ended && S.tsunami.mode !== 'classic') {
+        const ts = S.tsunami;
+        if (ts.mode === 'sandbox') {
+          S.storm = cfg.storm; S.rain = cfg.rain;
+          S.dawn = smooth(4.6, 9.1, cfg.hour) * (1 - smooth(15.4, 19.9, cfg.hour));
+        } else {
+          S.storm = sat(S.storm + 0.16 * ts.danger - 0.055 * (1 - ts.proximity));
+          S.rain = sat(S.rain + 0.11 * ts.danger);
+        }
+        S.tide = 0.65 * ts.danger;
+      }
 
       // wind: wanders slowly +-25 deg about the prevailing direction
       const wob = clamp((TW.noise2(t * 0.012, 1.3, 23) * 2 - 1) * 1.5, -1, 1);
@@ -7843,8 +9075,9 @@ void main(){
 
     function isLive() { return (S.phase === 'sailing' || S.phase === 'free') && resp.mode === 0 && G.heartHold < 0; }
 
-    function stepBoat(h) {
+    function stepBoat(h, time) {
       const b = B, ph = S.phase, live = isLive(), E = TW.env;
+      const ts = S.tsunami, wave = ts.count ? TS.sample(b.x, b.z, localWave, time) : null;
       const steerIn = live ? inp.steer : 0, trimIn = live ? inp.trim : 0;
       bs.slamCd -= h; bs.immune -= h; bs.bumpCd -= h;
 
@@ -7933,10 +9166,43 @@ void main(){
         if (assist.on && vT > assist.cap) { vT = assist.cap; if (u > vT) rate = 1.3; }
       }
       u += (vT - u) * (1 - Math.exp(-rate * h));
-      if (live) u -= clamp(bs.slope, -0.3, 0.3) * T.SURF * h * sat(au * 0.5 + 0.25);   // surf down faces, labour up them
+      if (live) u -= clamp(bs.slope, wave ? -1.4 : -0.3, wave ? 1.1 : 0.3) * (wave ? 4.1 : T.SURF) * h * sat(au * 0.5 + 0.25);
       u -= u * Math.abs(bs.yawRate) * T.TURN_BLEED * h;
       const vLee = live ? side * 0.55 * sailEff * windF * (1 - b.luff) : 0;
       v = damp(v, vLee, T.LAT_DAMP, h);
+      if (wave && live) {
+        // Couple the hull to the water's velocity. A broadside takes load on the entire rail.
+        const along = wave.vx * fx + wave.vz * fz, across = wave.vx * fz - wave.vz * fx;
+        const broadside = Math.abs(wave.gx * fz - wave.gz * fx);
+        u = clamp(u + clamp(along - u * 0.33, -5, 12) * h * (0.12 + 0.28 * wave.crest), -9, 24);
+        v = clamp(v + across * (1 - Math.exp(-h * 1.6)) * (0.45 + 0.24 * wave.face), -13, 13);
+        const drag = (1-Math.exp(-h*0.32*ts.flood))*wave.crest;
+        u = lerp(u,along,drag);
+        v = lerp(v,across,drag);
+        const force = sat((Math.abs(across) * 0.072 + broadside * 0.52) * (0.32 + 0.68 * wave.face) +
+          Math.max(0, wave.rise - 8) * 0.011);
+        ts.load = Math.max(ts.load, force);
+        const braced = (1 - 0.42 * (1 - b.sail)) * (assist.on ? 0.58 : 1);
+        const dunk = smooth(0.26, 0.92, force * braced + Math.abs(b.roll) * 0.22);
+        ts.flood = clamp(ts.flood + (dunk * 0.76 - 0.14) * h, 0, 1);
+        bs.list = damp(bs.list, -Math.sign(across) * (dunk * 0.98 + ts.flood * 0.45), 3, h);
+        if (force > 0.33 && bs.slamCd <= 0) {
+          bs.slamCd = 1.55;
+          CK.trauma = Math.max(CK.trauma, 0.13 + force * 0.39);
+          ts.lens = Math.max(ts.lens, force * 0.82);
+          TW.emit('tsunamiImpact', { strength: force, x: b.x, z: b.z });
+          TW.emit('bigWave', { strength: force, x: b.x + fx * 2.1, z: b.z + fz * 2.1 });
+        }
+        if (ph === 'sailing' && bs.immune <= 0) {
+          b.hull = Math.max(0, b.hull - (0.22 * smooth(0.44, 1, force) + 0.09 * ts.flood) * braced * h);
+          L.oil = Math.max(0, L.oil - 0.055 * ts.flood * h);
+          if (b.hull <= 0 || (ts.flood > 0.81 && Math.abs(b.roll) > 1.05)) {
+            b.hull = 0; stats.knocks++; beginRespawn('wreck');
+          } else if (ts.flood > 0.88) {
+            L.oil = 0; beginRespawn('lanternOut');
+          }
+        }
+      }
       b.vx = fx * u + fz * v; b.vz = fz * u - fx * v;
       b.speed = hyp(b.vx, b.vz);
       bs.u = u;
@@ -7945,7 +9211,7 @@ void main(){
 
       // ---- land and rocks ----
       b.aground = Math.max(0, b.aground - 2 * h);
-      collide(h);
+      collide(h, time);
       if (b.aground > 0.05) {
         // while touching, let the bow fall off toward open water so nobody stays pinned on a lee shore
         const fn = fx * bs.gnx + fz * bs.gnz;                 // bow . n  (< 0: still pointing at the obstacle)
@@ -7957,21 +9223,32 @@ void main(){
       }
 
       // ---- wave riding: four hull samples -> heave / pitch / roll springs ----
-      const hb = E.seaHeight(b.x + fx * 2.5, b.z + fz * 2.5, sea);
-      const hs = E.seaHeight(b.x - fx * 2.3, b.z - fz * 2.3, sea);
-      const hp = E.seaHeight(b.x + fz * 1.05, b.z - fx * 1.05, sea);
-      const hq = E.seaHeight(b.x - fz * 1.05, b.z + fx * 1.05, sea);
+      const hb = E.seaHeight(b.x + fx * 2.5, b.z + fz * 2.5, sea, time);
+      const hs = E.seaHeight(b.x - fx * 2.3, b.z - fz * 2.3, sea, time);
+      const hp = E.seaHeight(b.x + fz * 1.05, b.z - fx * 1.05, sea, time);
+      const hq = E.seaHeight(b.x - fz * 1.05, b.z + fx * 1.05, sea, time);
       bs.slope = (hb - hs) / 4.8;
-      const yT = (hb + hs) * 0.27 + (hp + hq) * 0.23 + 0.04 - bs.sink;
+      let yT = (hb + hs) * 0.27 + (hp + hq) * 0.23 + 0.04 - bs.sink;
       const y0 = b.y, p0 = b.pitch, r0 = b.roll;
-      bs.vy += (T.HEAVE_K * (yT - b.y) - T.HEAVE_C * bs.vy) * h; b.y += bs.vy * h;
-      const pT = -Math.atan2(hb - hs, 4.8) * 0.92;
+      if (wave) {
+        const center = E.seaHeight(b.x, b.z, sea, time) + 0.04 - bs.sink;
+        const bend = sat(Math.abs(center+bs.sink-0.04-(hb+hs)*0.5)*0.8);
+        yT = lerp(center,yT,lerp(0.38,0.16,bend));
+        const carry = clamp(wave.rise + wave.gx * b.vx + wave.gz * b.vz, -65, 65);
+        bs.vy = clamp(bs.vy + (112 * (yT - b.y) - 18 * (bs.vy - carry)) * h, -76, 76);
+        b.y = clamp(b.y + bs.vy * h, center - 0.9, center + 1.0);
+      } else {
+        bs.vy += (T.HEAVE_K * (yT - b.y) - T.HEAVE_C * bs.vy) * h;
+        b.y += bs.vy * h;
+      }
+      const pT = -Math.atan2(hb - hs, 4.8) * (wave ? 1 : 0.92);
       bs.pv += (T.PITCH_K * (pT - b.pitch) - T.PITCH_C * bs.pv) * h; b.pitch += bs.pv * h;
       const heel = -side * 0.2 * sailEff * windF * (1 - 0.75 * b.luff) * (live ? 1 : 0.5);   // lee rail down
       const lean = clamp(bs.yawRate * u * 0.011, -0.14, 0.14);                              // lean into the turn
-      const rT = Math.atan2(hp - hq, 2.1) * 0.62 + heel + lean + bs.list;
+      const rT = Math.atan2(hp - hq, 2.1) * (wave ? 0.83 : 0.62) + heel + lean + bs.list;
       bs.rv += (T.ROLL_K * (rT - b.roll) - T.ROLL_C * bs.rv) * h; b.roll += bs.rv * h;
-      b.pitch = clamp(b.pitch, -0.7, 0.7); b.roll = clamp(b.roll, -0.9, 0.9);
+      const pitchLimit = wave ? 1.14 : 0.7, rollLimit = wave ? 1.48 : 0.9;
+      b.pitch = clamp(b.pitch, -pitchLimit, pitchLimit); b.roll = clamp(b.roll, -rollLimit, rollLimit);
 
       // slams: the bow dropping hard at speed
       const slam = bs.pv * (0.35 + 0.085 * Math.abs(u)) + Math.max(0, -bs.vy) * 0.12;
@@ -8033,14 +9310,15 @@ void main(){
       b.aground = 1;
     }
 
-    function collide(h) {
+    function collide(h, time) {
       const b = B, tide = S.tide;
       const fx = Math.sin(b.heading), fz = Math.cos(b.heading);
       // --- terrain: deepest-grounded probe wins ---
       let worst = 0, wx = 0, wz = 0;
       for (let i = 0; i < 5; i++) {
         const px = b.x + fx * PROBE_F[i] + fz * PROBE_S[i], pz = b.z + fz * PROBE_F[i] - fx * PROBE_S[i];
-        const d = W.heightAt(px, pz) - tide + 0.5;
+        const longY = S.tsunami.count ? TS.sample(px, pz, texWave, time).y : 0;
+        const d = W.heightAt(px, pz) - tide + 0.5 - longY;
         if (d > worst) { worst = d; wx = px; wz = pz; }
       }
       if (worst > 0) {
@@ -8060,7 +9338,7 @@ void main(){
           for (let k = -1; k <= 1; k++) {
             const px = b.x + fx * 2.1 * k, pz = b.z + fz * 2.1 * k;
             const dx = px - r.x, dz = pz - r.z, d = hyp(dx, dz);
-            if (d < R) {
+            if (d < R && (!S.tsunami.count || b.y < r.h + 1.1)) {
               const il = d > 1e-3 ? 1 / d : 0;
               resolve(il ? dx * il : -fx, il ? dz * il : -fz, R - d + 0.02, px - dx * il * 1.0, pz - dz * il * 1.0, h);
               break;
@@ -8271,6 +9549,14 @@ void main(){
 
     function beginRespawn(kind) {
       if (resp.mode !== 0) return;
+      const ts = S.tsunami;
+      if (ts.count) {
+        ts.lens = Math.max(ts.lens, 0.78);
+        for (let i = 0; i < ts.count; i++) {
+          const p = ts.packets[i];
+          if (p.engaged && !p.passed) p.lost = true;
+        }
+      }
       resp.mode = 1; resp.t = 0; resp.kind = kind;
       TW.emit(kind === 'wreck' ? 'wreck' : 'lanternOut');
     }
@@ -8280,10 +9566,16 @@ void main(){
       if (resp.mode === 1) {
         resp.t += dt;
         f = sat(resp.t / 1.2);
-        if (resp.kind === 'wreck') { bs.sink = damp(bs.sink, 0.9, 1.5, dt); bs.list = damp(bs.list, 0.45, 1.5, dt); }
+        if (resp.kind === 'wreck') {
+          const wave = S.tsunami.count > 0;
+          bs.sink = damp(bs.sink, wave ? 2.65 : 0.9, 1.5, dt);
+          bs.list = damp(bs.list, wave ? Math.sign(B.roll || 1) * 1.6 : 0.45, 1.5, dt);
+        }
         if (resp.t >= 1.55) {
           placeBoat(respawnPt.x, respawnPt.z, respawnPt.heading, 0);
           B.hull = Math.max(B.hull, 0.6); L.oil = 1; L.intensity = 0.2;
+          S.tsunami.flood = 0;
+          if (S.tsunami.count) bs.immune = 5;
           B.sail = 0.3; G.autoSail = 0.7; G.flare = 0.6; G.lowArmed = true; G.kindleIdx = -1;
           stats.respawns++;
           endExposure();
@@ -8337,6 +9629,7 @@ void main(){
       G.flare = Math.max(0, G.flare - dt * 0.7);
       let target = L.oil <= 0 ? 0 : (0.22 + 0.78 * smooth(0, 0.15, L.oil)) * (1 + 0.3 * G.flare);   // bright until ~15 %, then it gutters
       if (resp.mode === 1) target *= resp.kind === 'lanternOut' ? 0 : 0.4;
+      if (S.tsunami.count) target *= 1 - 0.90 * S.tsunami.flood;
       L.intensity = damp(L.intensity, target, L.oil <= 0 ? 2.5 : 4, dt);
       const gut = 1 - smooth(0.03, 0.2, L.oil);
       const n1 = TW.noise2(t * 7.3, 1.7, 11) - 0.5, n2 = TW.noise2(t * 19.1, 4.2, 12) - 0.5, n3 = TW.noise2(t * 2.1, 9.9, 13) - 0.5;
@@ -8564,9 +9857,47 @@ void main(){
         fov = lerp(fov, HP.fov, we);
       }
 
-      // --- never under water, never inside an island ---
+      const ts = S.tsunami, front = ts.next, waveView = (1 - wt) * (1 - we) * (1 - wk);
+      let lowShot = 0;
+      if (ts.mode !== 'classic' && waveView > 0.01) {
+        const mode = cfg.camera === 'chase' && cfg.cinematic ? 'auto' : cfg.camera;
+        const framing = ts.proximity * waveView;
+        const wide = mode === 'wide' ? 1 : mode === 'auto' ? (1-smooth(300,540,front?.distance ?? 1000))*(1-smooth(0.26,0.82,ts.proximity)) : 0;
+        const side = mode === 'side' ? 1 : mode === 'auto' ? smooth(0.45,0.94,ts.proximity)*0.86 : 0;
+        const water = mode === 'water' ? 1 : mode === 'auto' ? 0.48*framing : 0;
+        const rate = cfg.shake === 0 ? 1.2 : 2.4;
+        CK.wide = snap ? wide : damp(CK.wide || 0,wide,rate,dt);
+        CK.side = snap ? side : damp(CK.side || 0,side,rate,dt);
+        CK.water = snap ? water : damp(CK.water || 0,water,rate,dt);
+        const cinematic = sat(CK.wide + CK.side + CK.water)*waveView;
+        lowShot = CK.water * waveView;
+        fov = lerp(fov, 68 + 3*CK.wide, Math.max(framing*0.70, cinematic*0.86));
+        if (cinematic > 0.002) {
+          const want = front ? Math.atan2(-front.dx, -front.dz) : yaw;
+          CK.waveYaw = snap || CK.waveYaw === undefined ? want : CK.waveYaw + wrap(want-CK.waveYaw)*(1-Math.exp(-2.3*dt));
+          const axis = CK.waveYaw;
+          const orbit = axis + 0.38 + 1.04*CK.side - 0.25*CK.wide + CK.oYaw;
+          const back = 18 + 27*CK.wide + 8*CK.side;
+          px = lerp(px,b.x-Math.sin(orbit)*back,cinematic);
+          pz = lerp(pz,b.z-Math.cos(orbit)*back,cinematic);
+          py = lerp(py,CK.by+2.1+13*CK.wide-1.35*CK.water,cinematic);
+          const aim = 5 + 15*CK.wide + 4*CK.side;
+          tx = lerp(tx,b.x+Math.sin(axis)*aim,cinematic);
+          tz = lerp(tz,b.z+Math.cos(axis)*aim,cinematic);
+        }
+        if (front && !CK.drag && Math.abs(CK.oYaw) < 0.25) {
+          const lead = 1 - smooth(0.8, 1.5, Math.abs(wrap(Math.atan2(-front.dx, -front.dz) - yaw)));
+          const aim = Math.max(cinematic, lead * framing);
+          py -= 1.35 * framing;
+          ty += Math.min(8, 19 * front.height / Math.max(45, front.distance)) * aim * smooth(22, 135, front.distance);
+        }
+      }
+
+      // Terrain is a hard floor. A wreck can briefly take the lens below the surface.
       const seaY = E.seaHeight(px, pz, sea);
-      let floor = seaY + T.CAM_MIN_CLEAR;
+      const dive = ts.count && resp.mode === 1 && resp.kind === 'wreck'
+        ? smooth(0.17, 0.48, resp.t) * (1 - smooth(0.70, 1.14, resp.t)) : 0;
+      let floor = seaY + lerp(T.CAM_MIN_CLEAR, dive ? -0.63 : 0.63, Math.max(dive, lowShot, ts.proximity * waveView));
       const th = W.heightAt(px, pz);
       if (th + 2.2 > floor) floor = th + 2.2;
       CK.pull = snap ? 1 : damp(CK.pull, th > py - 1.0 && wt < 0.5 && we < 0.5 ? 0.5 : 1, 2.5, dt);   // tuck in when the land is in the way
@@ -8575,15 +9906,17 @@ void main(){
 
       // --- shake (thunder, slams, knocks) ---
       CK.trauma = Math.max(0, CK.trauma - dt * 1.5); CK.kick = Math.max(0, CK.kick - dt * 2.2);
-      const sh = CK.trauma * CK.trauma;
+      const shake = cfg.shake;
+      const sh = CK.trauma * CK.trauma * shake;
       let roll = clamp(-CK.yawVel * 0.03, -0.035, 0.035) * (1 - wt) * (1 - we);
       if (sh > 0.0004) {
         tx += (TW.noise2(time * 19, 0.5, 31) - 0.5) * sh * 2.6; ty += (TW.noise2(time * 23, 3.5, 32) - 0.5) * sh * 2.0; tz += (TW.noise2(time * 21, 7.5, 33) - 0.5) * sh * 2.6;
         py += (TW.noise2(time * 17, 5.5, 34) - 0.5) * sh * 0.5;
         roll += (TW.noise2(time * 15, 9.5, 35) - 0.5) * sh * 0.09;
       }
-      py -= CK.kick * 0.22;
-      if (py < CK.floor) py = CK.floor;
+      py -= CK.kick * 0.22 * shake;
+      if (dive > 0) py = lerp(py, seaY - 0.60, dive);
+      else if (py < CK.floor) py = CK.floor;
       if (py < floor) py = floor;
 
       // (the staged shots solve lens and tilt together, so there the lens must not lag its tilt)
@@ -8592,10 +9925,67 @@ void main(){
       c.pos[0] = px; c.pos[1] = py; c.pos[2] = pz;
       c.target[0] = tx; c.target[1] = ty; c.target[2] = tz;
       c.up[0] = -cy * roll; c.up[1] = 1; c.up[2] = sy * roll;      // a hint of bank into the turn, horizon otherwise level
-      c.fov = CK.fov + CK.kick * 1.5;
+      c.fov = CK.fov + CK.kick * 1.5 * shake;
+      updateWaterView(dt);
       CK.snap = false;
       const clear = py - seaY;
       if (clear < debug.minCamClear) debug.minCamClear = clear;
+    }
+
+    function updateWaterView(dt, snap = false) {
+      const ts = S.tsunami, c = S.cam.pos;
+      const depth = TW.env.seaHeight(c[0],c[2],sea)-c[1];
+      const prior = ts.waterView;
+      ts.waterDepth = depth;
+      ts.waterView = depth > (prior === 'below' ? 0.07 : 0.19) ? 'below'
+        : depth < (prior === 'above' ? -0.08 : -0.25) ? 'above' : 'crossing';
+      const target = smooth(-0.075,0.35,depth);
+      ts.submerged = snap ? target : damp(ts.submerged,target,target > ts.submerged ? 12 : 5.5,dt);
+    }
+
+    let photoBackup = null;
+    function photoPose(values) {
+      const photo = S.photo;
+      if (!photo) return false;
+      for (const [key,min,max] of [['orbit',-180,180],['height',0.7,64],['distance',5,150],['fov',28,82],['exposure',0.3,3.1]]) {
+        if (Number.isFinite(values[key])) photo[key] = clamp(values[key],min,max);
+      }
+      if ('painterly' in values) photo.painterly = Boolean(values.painterly);
+      const yaw = B.heading + photo.orbit*DEG, c = S.cam;
+      const x = B.x-Math.sin(yaw)*photo.distance, z = B.z-Math.cos(yaw)*photo.distance;
+      const y = Math.max(TW.env.seaHeight(x,z,sea)+0.5,W.heightAt(x,z)+1.7,B.y+photo.height);
+      c.pos[0]=x; c.pos[1]=y; c.pos[2]=z;
+      c.target[0]=B.x; c.target[1]=B.y+2.4; c.target[2]=B.z;
+      c.up[0]=0; c.up[1]=1; c.up[2]=0;
+      c.fov=photo.fov;
+      TW.post.params.exposure=photo.exposure;
+      TW.post.params.painterly=photo.painterly ? photoBackup.paint || 1 : 0;
+      updateWaterView(0,true);
+      return true;
+    }
+    function photoMode(open) {
+      if (!S || (open && S.tsunami.mode !== 'sandbox')) return false;
+      if (open) {
+        if (S.photo || !['sailing','free'].includes(S.phase)) return false;
+        pause();
+        const c = S.cam, p = TW.post.params;
+        photoBackup = { pos:c.pos.slice(), target:c.target.slice(), up:c.up.slice(), fov:c.fov, exposure:p.exposure, paint:p.painterly };
+        S.photo = {
+          orbit:wrap(Math.atan2(B.x-c.pos[0],B.z-c.pos[2])-B.heading)/DEG,
+          height:clamp(c.pos[1]-B.y,0.7,64), distance:clamp(hyp(c.pos[0]-B.x,c.pos[2]-B.z),5,150),
+          fov:c.fov, exposure:p.exposure, painterly:p.painterly > 0,
+        };
+      } else {
+        if (!S.photo) return false;
+        const c=S.cam, old=photoBackup;
+        c.pos.splice(0,3,...old.pos); c.target.splice(0,3,...old.target); c.up.splice(0,3,...old.up); c.fov=old.fov;
+        TW.post.params.exposure=old.exposure; TW.post.params.painterly=old.paint;
+        S.photo=null; photoBackup=null;
+        updateWaterView(0,true);
+        resume();
+      }
+      TW.emit('photoMode',open);
+      return true;
     }
 
     // ===========================================================================
@@ -8644,7 +10034,7 @@ void main(){
         } else o = hud.objective;
         hud.objective = o;
       }
-      let dg = Math.max(sat(1 - L.oil / 0.25), sat(1 - b.hull / 0.4), sat(bs.maw * 1.4));
+      let dg = Math.max(sat(1 - L.oil / 0.25), sat(1 - b.hull / 0.4), sat(bs.maw * 1.4), S.tsunami.danger * 0.68);
       if (ph !== 'sailing') dg = 0;
       G.dangerS = damp(G.dangerS, dg, 3, dt);
       hud.danger = G.dangerS;
@@ -8655,8 +10045,13 @@ void main(){
     // ===========================================================================
     function resetRun() {
       const sp = W.spawn || { x: 0, z: 0, heading: 0 };
+      if (S.photo) photoMode(false);
+      resetWaves();
       S.beacons = W.beacons.map(() => ({ lit: 0, kindled: false, progress: 0 }));
-      if (W.floats) for (let i = 0; i < W.floats.length; i++) W.floats[i].taken = false;
+      if (W.floats) for (const f of W.floats) {
+        f.homeX ??= f.x; f.homeZ ??= f.z;
+        f.taken = false; f.x = f.homeX; f.z = f.homeZ;
+      }
       G.outerTotal = 0; G.heartIdx = -1;
       W.beacons.forEach((wb, i) => { if (wb.isHeart) G.heartIdx = i; else G.outerTotal++; });
       stats.time = 0; stats.floats = 0; stats.knocks = 0; stats.respawns = 0; stats.distance = 0;
@@ -8726,6 +10121,7 @@ void main(){
       beginSailing();
       TW.emit('start');
       applyDebugQuery();
+      if (TW.qs('tsunami', '') === 'now') launchWaves(true);
     }
 
     function pause() {
@@ -8737,7 +10133,7 @@ void main(){
     }
 
     function resume() {
-      if (!S || S.phase !== 'paused') return;
+      if (!S || S.phase !== 'paused' || S.photo) return;
       S.phase = G.prevPhase === 'free' ? 'free' : 'sailing';
       TW.emit('resume');
     }
@@ -8746,6 +10142,8 @@ void main(){
       if (!S) return;
       resetRun();
       beginSailing();
+      applyDebugQuery();
+      if (TW.qs('tsunami', '') === 'now') launchWaves(true);
       G.tutStep = 1; G.tutT = 4;                 // skip the control reminder, keep the first objective line
       CK.wTitle = 0; G.introFade = 1; G.introRate = 1.1;
       clearKeys();
@@ -8768,12 +10166,18 @@ void main(){
       if (S.beacons.length !== W.beacons.length) S.beacons = W.beacons.map(() => ({ lit: 0, kindled: false, progress: 0 }));
       if (S.phase === 'paused') { hud.fade = Math.max(hud.fade, 0); return; }    // the world holds its breath
       gatherInput(dt);
+      updateWaves(dt);
       updateWeather(dt);
-      // semi-fixed sub-steps: never longer than 1/60 s, at most 4 a frame
-      let n = Math.ceil(dt * 60 - 1e-6);
-      if (n < 1) n = 1; else if (n > 4) n = 4;
+      if (S.tsunami.mode !== 'classic') {
+        for (const key of ['storm', 'rain', 'dawn']) if (TW.q.has(key)) S[key] = sat(TW.qf(key, S[key]));
+        if (TW.q.has('vortex')) S.vortexStrength = sat(TW.qf('vortex', S.vortexStrength));
+        TW.env.syncWaves();
+      }
+      // Keep long-wave force and contact sampling at 120 Hz or finer during a surge.
+      const tsActive = S.tsunami.count > 0;
+      const n = Math.max(1, Math.min(tsActive ? 12 : 4, Math.ceil(dt * (tsActive ? 120 : 60) - 1e-6)));
       const h = dt / n;
-      if (h > 0) for (let i = 0; i < n; i++) stepBoat(h);
+      if (h > 0) for (let i = 0; i < n; i++) stepBoat(h, tsActive ? S.time - dt + (i + 1) * h : S.time);
       updateProgress(dt);
       updateHeart(dt);
       updateLantern(dt);
@@ -8788,10 +10192,10 @@ void main(){
     // ===========================================================================
     // DEBUG (query params / TW.game.debug.go) — harmless in production
     // ===========================================================================
-    function dbgGo(name) {
+    function dbgGo(name, index) {
       const b = B, wb = W.beacons;
       if (name === 'kindle' || name === 'ring') {
-        const i = Math.max(0, nearestUnlit(true)), d = wb[i].dock;
+        const i = Number.isInteger(index) && wb[index] ? index : Math.max(0, nearestUnlit(true)), d = wb[i].dock;
         let ax = d.x - wb[i].x, az = d.z - wb[i].z; const l = hyp(ax, az) || 1; ax /= l; az /= l;
         if (name === 'ring') { placeBoat(d.x, d.z, Math.atan2(ax, az), 0); b.sail = 0; G.autoSail = -1; }
         else { placeBoat(d.x + ax * 75, d.z + az * 75, Math.atan2(-ax, -az), 6); b.sail = 0.7; }
@@ -8834,12 +10238,15 @@ void main(){
       if (q.has('gpos')) { const a = q.get('gpos').split(',').map(Number); if (a.length >= 2 && isFinite(a[0]) && isFinite(a[1])) placeBoat(a[0], a[1], B.heading, 0); }
       if (q.has('ghead')) placeBoat(B.x, B.z, TW.qf('ghead', 0) * DEG, 0);
       if (q.has('gsail')) { B.sail = clamp(TW.qf('gsail', 0.7), 0, 1); G.autoSail = -1; }
-      if (q.has('gtest')) q.get('gtest').split(',').forEach(dbgGo);
+      if (q.has('gtest')) q.get('gtest').split(',').forEach((name) => dbgGo(name));
       if (q.has('gcam')) { CK.wTitle = 0; }      // skip the title -> chase glide (for screenshots)
     }
 
     TW.game = {
       init: init, update: update, start: start, pause: pause, resume: resume, restart: restart, sailOn: sailOn,
+      selectMode, toTitle, launchTsunami: () => launchWaves(true),
+      updateWaterView,
+      photoMode, photoPose,
       touch: touch, hud: hud, stats: stats, debug: debug, tuning: T
     };
   })();
@@ -8961,6 +10368,43 @@ void main(){
 .twui-premise span{display:block}
 @media (min-width:720px){.twui-premise span{white-space:nowrap}}
 .twui-title-row{display:flex;flex-wrap:wrap;align-items:center;gap:.5em 2.2em;margin-bottom:.8em}
+.twui-edition{margin-top:.45em;color:var(--tw-ember);font-size:.89em;letter-spacing:.24em;text-transform:uppercase}
+.twui-modes{display:flex;flex-wrap:wrap;gap:.42em;margin:0 0 .8em}
+.twui-modes .twui-btn{font-size:.76em;min-height:2.9em;padding:.55em .72em;letter-spacing:.075em}
+.twui-modes [aria-pressed="true"]{border-color:var(--tw-ember);color:var(--tw-foam);background:color-mix(in srgb,var(--tw-ember) 18%,var(--tw-ink))}
+.twui-tsunami{position:absolute;left:var(--twui-gl);top:calc(var(--twui-gt) + 6.9em);max-width:min(22em,calc(100% - 2.5em));min-width:11em;padding:.62em .8em .66em;border:1px solid var(--twui-rule-strong);color:var(--tw-foam);background:rgba(10,19,25,.84);font-size:.84em;text-shadow:0 1px 2px var(--tw-ink)}
+.twui-tsunami strong{display:block;color:var(--tw-ember);font-size:.98em;letter-spacing:.135em}
+.twui-tsunami[data-urgent="true"]{border-color:var(--tw-ember)}
+.twui-tsunami dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.36em .67em;margin:.42em 0 0}
+.twui-tsunami dt{font-size:.72em;color:var(--tw-mist);letter-spacing:.07em}
+.twui-tsunami dd{margin:0;white-space:nowrap}
+.twui-tsunami button{margin-top:.55em}
+.twui-quiet .twui-tsunami,.twui-hush .twui-tsunami{visibility:hidden}
+.twui-sandbox{position:absolute;left:var(--twui-gl);top:calc(var(--twui-gt) + 1.1em);z-index:8;width:min(30em,calc(100% - 2.1em));max-height:calc(100% - 3.3em);overflow:auto;overscroll-behavior:contain;pointer-events:auto;background:#131e25;border:1px solid var(--tw-ember);color:var(--tw-foam);padding:.74em .95em;box-shadow:0 .6em 2em #07090d;touch-action:pan-y}
+.twui-sandbox header,.twui-sandbox footer{display:flex;align-items:center;justify-content:space-between;gap:.5em}
+.twui-sandbox h2{font-size:1.02em;letter-spacing:.145em;text-transform:uppercase;margin:0;color:var(--tw-ember)}
+.twui-sandbox-fields{display:grid;grid-template-columns:1fr 1fr;gap:.6em .85em;margin:.65em 0}
+.twui-sandbox label,.twui-camera-controls label{font-size:.81em;color:var(--tw-foam)}
+.twui-sandbox details{border-top:1px solid var(--twui-rule-strong);margin:.54em 0;padding:.38em 0}
+.twui-sandbox summary{cursor:pointer;color:var(--tw-ember);padding:.34em 0;touch-action:manipulation}
+.twui-sandbox .twui-presets{display:block;width:100%;margin:.6em 0}
+.twui-photo{top:auto;bottom:var(--twui-gb);max-height:calc(100% - 2em)}
+.twui-root.twui-photograph>.twui-hud,.twui-root.twui-photograph>.twui-pause,.twui-root.twui-photograph>.twui-fadetxt,.twui-root.twui-photograph>.twui-vig,.twui-root.twui-photograph>.twui-flash{display:none}
+.twui-sandbox label output{float:right;color:var(--tw-ember);margin-left:.22em}
+.twui-sandbox input[type=range]{display:block;width:100%;margin:.24em 0 0;accent-color:var(--tw-ember);min-height:26px;touch-action:pan-y}
+.twui-sandbox select,.twui-camera-controls select{background:var(--tw-ink);color:var(--tw-foam);border:1px solid var(--twui-rule-strong);font:inherit;padding:.38em}
+.twui-sandbox select{display:block;width:100%;margin-top:.24em}
+.twui-sandbox [disabled]{opacity:.56}
+.twui-camera-controls{display:flex;gap:.45em .85em;flex-wrap:wrap;justify-content:center;pointer-events:auto}
+.twui-camera-controls input{accent-color:var(--tw-ember)}
+@media (max-width:640px){
+  .twui-tsunami{top:calc(var(--twui-gt) + 8.7em);font-size:.83em}
+  .twui-modes .twui-btn{min-height:44px}
+}
+@media (max-height:510px) and (orientation:landscape){
+  .twui-tsunami{top:calc(var(--twui-gt) + 5.9em);font-size:.75em}
+  .twui-sandbox-fields{gap:.28em .6em}
+}
 .twui-rotate{display:none;align-items:center;gap:.6em;margin-top:.9em;font-style:italic;font-size:.84em;color:var(--tw-mist)}
 @media (orientation:portrait) and (max-width:520px){.twui-touch .twui-rotate{display:flex}}
 
@@ -9194,7 +10638,7 @@ void main(){
     const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
     const world = () => demoWorld || TW.world || null;
     const game = () => TW.game || null;
-    const call = (name) => { const g = game(); if (g && typeof g[name] === 'function') { try { g[name](); } catch (e) { console.error('[TW] ui: game.' + name + ' threw', e); } } };
+    const call = (name, ...args) => { const g = game(); if (g && typeof g[name] === 'function') { try { g[name](...args); } catch (e) { console.error('[TW] ui: game.' + name + ' threw', e); } } };
     const touchObj = () => { const g = game(); if (!g) return null; if (!g.touch || typeof g.touch !== 'object') g.touch = { steer: 0, trim: 0, kindle: false }; return g.touch; };
     const audioStart = () => { try { if (TW.audio && TW.audio.start) TW.audio.start(); } catch (e) { /* audio is optional */ } };
     const click = () => TW.emit('ui:click');
@@ -9269,6 +10713,236 @@ void main(){
       call('start');
       focusGame();
     }
+
+    const modeNames = {
+      classic: 'Classic — The Long Gale',
+      tsunami: 'Tsunami — The Wrath of the Sea',
+      sandbox: 'Tsunami Sandbox',
+    };
+    function syncMode() {
+      const mode = TW.state.tsunami.mode;
+      for (const key in E.modes) E.modes[key].setAttribute('aria-pressed', String(mode === key));
+      if (mode === 'classic') {
+        E.premise.innerHTML = '<span>The Long Gale has put out every light in the Thrumming Isles.</span><span>You carry the last flame.</span>';
+      } else {
+        E.premise.textContent = mode === 'tsunami' ? 'Carry the last flame across the Thrumming Isles. Watch the sea, then turn your bow into the surge.'
+          : 'Set the conditions, send a wave across the isles, and take the helm.';
+      }
+    }
+
+    function showSandbox(open) {
+      E.sandbox.hidden = !open;
+      E.sandboxButton.setAttribute('aria-expanded', String(open));
+      if (open) E.closeSandbox.focus({ preventScroll: true });
+      else if (document.activeElement && E.sandbox.contains(document.activeElement)) E.sandboxButton.focus({ preventScroll: true });
+    }
+
+    const cfgWave = TW.tsunami.settings;
+    function waterLook(mode) {
+      cfgWave.look = mode;
+      const p = postParams();
+      const look = { painterly:[1,1,1,1], natural:[0,0.63,0.78,0.43], cinematic:[0.43,0.87,1,1.35] }[mode];
+      if (!look || !p) return;
+      [p.painterly,p.bloom,p.grade,p.vignette] = look;
+      painterlyOn = p.painterly > 0;
+      if (painterlyOn) painterlyVal = p.painterly;
+      syncToggles();
+    }
+
+    function applyOceanPreset(key) {
+      const entry = {
+        living: [50,10.0,0.72,0.38,1.18,1.1,0.9,0.60,'auto','painterly',1.64],
+        moon: [65,0.0,0.85,0.46,1.05,1.3,1.22,0.52,'water','cinematic',1.8],
+        last: [40,6.4,0.42,0.12,0.96,0.95,0.68,0.73,'side','painterly',1.53],
+        breaking: [50,13.2,0.77,0.24,1.53,1.65,1.45,0.41,'side','cinematic',1.68],
+        leviathan: [135,0.0,0.92,0.72,1.28,1.42,1.29,0.45,'wide','cinematic',1.78],
+        silent: [10,11.5,0.06,0,0.35,0.62,0.27,0.88,'chase','natural',1.27],
+      }[key];
+      if (!entry) return;
+      [cfgWave.height,cfgWave.hour,cfgWave.storm,cfgWave.rain,cfgWave.breaking,cfgWave.foam,cfgWave.spray,
+        cfgWave.clarity,cfgWave.camera,cfgWave.look] = entry;
+      cfgWave.cinematic = false; cfgWave.slow = 1; cfgWave.lighting = 2;
+      postParams().exposure = entry[10];
+      waterLook(cfgWave.look);
+      if (key === 'breaking') {
+        const b = TW.state.boat;
+        let nearest = null, distance = Infinity;
+        for (const isle of TW.world.islands) {
+          const d = Math.hypot(b.x-isle.x,b.z-isle.z);
+          if (d < distance) { nearest = isle; distance = d; }
+        }
+        if (nearest) cfgWave.direction = (Math.round(Math.atan2(nearest.x-b.x,nearest.z-b.z)*180/Math.PI)+360)%360;
+      }
+      for (const refresh of E.sandboxRefresh) refresh();
+    }
+
+    function slider(name, min, max, step, unit, get, set) {
+      const label = el('label','',name+' '), output=el('output'), input=el('input');
+      input.type='range'; input.min=min; input.max=max; input.step=step; input.setAttribute('aria-label',name);
+      const refresh = () => { input.value=get(); output.textContent=Number(input.value)+unit; };
+      input.oninput=() => { set(Number(input.value)); output.textContent=input.value+unit; };
+      label.append(output,input); refresh();
+      return { label, refresh };
+    }
+
+    function optionField(name, choices, get, set) {
+      const label=el('label','',name+' '), select=el('select');
+      for (const [value,caption] of choices) {
+        const opt=el('option'); opt.value=value; opt.textContent=caption; select.appendChild(opt);
+      }
+      select.onchange=() => set(select.value);
+      const refresh=() => { select.value=get(); };
+      label.appendChild(select); refresh();
+      return { label, select, refresh };
+    }
+
+    function cameraControls() {
+      const row = el('div', 'twui-camera-controls');
+      const layout = el('label', '', '<input type="checkbox"> Cinematic camera');
+      const camera = layout.firstChild;
+      camera.checked = cfgWave.cinematic;
+      camera.onchange = () => { cfgWave.cinematic = camera.checked; };
+      E.cameraChecks.push(camera);
+      const motion = el('label', '', 'Camera shake ');
+      const select = el('select', '', '<option value="1">Full</option><option value="0.35">Reduced</option><option value="0">Off</option>');
+      select.value = String(cfgWave.shake);
+      select.onchange = () => { cfgWave.shake = Number(select.value); };
+      motion.appendChild(select);
+      row.append(layout, motion);
+      return row;
+    }
+
+    function buildSandbox() {
+      const panel = el('section', 'twui-sandbox');
+      panel.hidden = true;
+      panel.id = 'tw-tsunami-sandbox';
+      panel.setAttribute('aria-label', 'Tsunami Sandbox controls');
+      const head = el('header', '', '<h2>Tsunami Sandbox</h2>');
+      E.closeSandbox = button('twui-btn', 'Close', null, () => showSandbox(false));
+      head.appendChild(E.closeSandbox);
+      const fields = el('div', 'twui-sandbox-fields');
+      E.sandboxRefresh = [];
+      const preset = optionField('Ocean preset', [['','Custom'],['living','The Living Ocean'],['moon','Moonlit Fury'],
+        ['last','The Last Light'],['breaking','The Breaking Sea'],['leviathan','Leviathan'],['silent','Silent Ocean']], () => '', applyOceanPreset);
+      preset.label.className='twui-presets';
+      for (const [key, name, min, max, step, unit] of [
+        ['height', 'Wave height', 10, 150, 1, ' m'], ['speed', 'Wave speed', 12, 54, 1, ' m/s'],
+        ['direction', 'Wave heading', 0, 359, 1, '°'], ['width', 'Wave width', 300, 1100, 10, ' m'],
+        ['waves', 'Wave count', 1, TW.tsunami.MAX, 1, ''], ['storm', 'Storm', 0, 1, 0.05, ''],
+        ['rain', 'Rain', 0, 1, 0.05, ''], ['hour', 'Time of day', 0, 23.5, 0.5, ' h'],
+        ['slow', 'Simulation speed', 0.25, 1, 0.25, '×'],
+      ]) {
+        const control = slider(name,min,max,step,unit,() => cfgWave[key],(v) => { cfgWave[key]=v; preset.select.value=''; });
+        E.sandboxRefresh.push(control.refresh); fields.appendChild(control.label);
+      }
+      const graphics = el('label', '', 'Graphics quality');
+      E.graphics = el('select', '', '<option value="0">Low</option><option value="1">Medium</option><option value="2">High</option><option value="3">Ultra</option>');
+      E.graphics.onchange = () => { TW.quality.manualLevel = TW.setQuality(Number(E.graphics.value)); };
+      graphics.appendChild(E.graphics); fields.appendChild(graphics);
+      const lookOpts = el('details'), lookFields = el('div','twui-sandbox-fields');
+      lookOpts.append(el('summary','','Water, camera &amp; lighting'),lookFields);
+      for (const [key,name,min,max,step] of [
+        ['breaking','Breaking intensity',0,1.6,0.05],['foam','Foam persistence',0.28,2.1,0.01],
+        ['spray','Sea spray',0,1.6,0.05],['clarity','Water clarity',0,1,0.01],
+        ['painterly','Painterly intensity',0,1,0.05],['exposure','Exposure',0.3,3.1,0.02],
+      ]) {
+        const post = key === 'painterly' || key === 'exposure';
+        const control=slider(name,min,max,step,'',() => post ? postParams()[key] : cfgWave[key],(v) => {
+          if (post) {
+            postParams()[key]=v;
+            if (key === 'painterly') { painterlyOn=v>0; if (v>0) painterlyVal=v; syncToggles(); }
+          } else cfgWave[key]=v;
+          preset.select.value='';
+        });
+        E.sandboxRefresh.push(control.refresh); lookFields.appendChild(control.label);
+      }
+      for (const control of [
+        optionField('Camera mode',[['chase','Chase'],['water','Water level'],['side','Cinematic side'],['wide','Wide'],['auto','Cinematic auto']],
+          () => cfgWave.camera,v => { cfgWave.camera=v; cfgWave.cinematic=false; }),
+        optionField('Water lighting',[['0','Simple'],['1','Enhanced'],['2','Full']],() => cfgWave.lighting,v => { cfgWave.lighting=+v; }),
+        optionField('Visual style',[['painterly','Painterly'],['natural','Natural'],['cinematic','Cinematic']],() => cfgWave.look,v => {
+          waterLook(v); for (const refresh of E.sandboxRefresh) refresh();
+        }),
+      ]) {
+        E.sandboxRefresh.push(control.refresh); lookFields.appendChild(control.label);
+      }
+      const foot = el('footer');
+      E.launchWave = button('twui-btn twui-btn--pri', 'Launch wave train', null, () => {
+        if (game().launchTsunami()) { showSandbox(false); focusGame(); }
+      });
+      const cine = el('label', '', '<input type="checkbox"> Cinematic camera');
+      const box = cine.firstChild;
+      box.checked = cfgWave.cinematic;
+      box.onchange = () => { cfgWave.cinematic = box.checked; };
+      E.cameraChecks.push(box);
+      foot.append(cine, E.launchWave);
+      panel.append(head, preset.label, fields, lookOpts, foot);
+      E.sandbox = panel;
+      return panel;
+    }
+
+    function buildPhoto() {
+      const dialog=el('section','twui-sandbox twui-photo');
+      dialog.hidden=true; dialog.setAttribute('aria-label','Photo Mode');
+      const header=el('header','','<h2>Photo Mode</h2>');
+      header.appendChild(button('twui-btn','Exit photo mode',null,() => { game().photoMode(false); focusGame(); }));
+      const fields=el('div','twui-sandbox-fields');
+      const saved = [];
+      for (const [key,name,min,max,step,unit] of [
+        ['orbit','Orbit',-180,180,1,'°'],['height','Camera height',0.7,64,0.1,' m'],
+        ['distance','Camera distance',5,150,1,' m'],['fov','Field of view',28,82,1,'°'],['exposure','Photo exposure',0.3,3.1,0.02,''],
+      ]) {
+        const control=slider(name,min,max,step,unit,() => TW.state.photo?.[key] ?? min,v => game().photoPose({[key]:v}));
+        saved.push(control.refresh); fields.appendChild(control.label);
+      }
+      const paint=el('label','','<input type="checkbox"> Painterly rendering');
+      paint.firstChild.onchange=() => game().photoPose({painterly:paint.firstChild.checked});
+      fields.appendChild(paint);
+      const resolution=optionField('Photo resolution',[['1','Canvas'],['2','Up to 2×']],() => 1,() => {});
+      fields.appendChild(resolution.label);
+      const footer=el('footer'), status=el('output');
+      const save=button('twui-btn twui-btn--pri','Save PNG',null,async () => {
+        save.disabled=true; status.textContent='Capturing…';
+        const blob=await TW.exportPhoto(+resolution.select.value);
+        save.disabled=false;
+        if (!blob) { status.textContent='Capture unavailable'; return; }
+        const link=document.createElement('a');
+        link.href=URL.createObjectURL(blob); link.download='tidewright-'+Math.round(TW.state.time*1000)+'.png';
+        link.click(); setTimeout(() => URL.revokeObjectURL(link.href),2000);
+        status.textContent='PNG ready';
+      });
+      footer.append(status,save); dialog.append(header,fields,footer);
+      TW.on('photoMode',open => {
+        dialog.hidden=!open; root.classList.toggle('twui-photograph',open);
+        if (open) {
+          showSandbox(false); status.textContent=''; paint.firstChild.checked=TW.state.photo.painterly;
+          for (const refresh of saved) refresh();
+          header.lastChild.focus({preventScroll:true});
+        }
+      });
+      return dialog;
+    }
+
+    function updateWaveHud(S, playing) {
+      const ts = S.tsunami;
+      E.tsunami.hidden = ts.mode === 'classic' || !playing;
+      if (E.tsunami.hidden) return;
+      const active = ts.stage >= 1 && ts.stage <= 5, p = ts.next;
+      E.tsunami.dataset.urgent = String(ts.danger > 0.57);
+      setTxt('ts-heading', E.tsunamiHeading, active ? 'TSUNAMI WARNING' : ts.mode === 'sandbox' ? 'TSUNAMI SANDBOX' : 'TSUNAMI WATCH');
+      const dir = p ? (Math.round(Math.atan2(p.dx, p.dz)*180/Math.PI) + 360) % 360 : 0;
+      const dist = p ? Math.max(0, p.distance - p.width*0.70) : 0;
+      const approach = p ? Math.max(1, p.speed - S.boat.vx*p.dx - S.boat.vz*p.dz) : 1;
+      const values = [TW.tsunami.stages[ts.stage], p ? Math.round(p.height) + ' m' : '—',
+        p ? Math.round(dist) + ' m' : '—', p ? dir + '°' : '—', p ? Math.ceil(dist/approach) + ' s' : '—',
+        p ? TW.tsunami.tier(p.height).name : '—', Math.round(S.boat.hull * 100) + '%', String(ts.survived)];
+      for (let i = 0; i < values.length; i++) setTxt('ts-' + i, E.waveInfo[i], values[i]);
+      E.sandboxButton.hidden = ts.mode !== 'sandbox';
+      E.photoButton.hidden = ts.mode !== 'sandbox';
+      E.launchWave.disabled = ts.count > 0 || S.phase !== 'sailing';
+      if (!E.sandbox.hidden && E.graphics !== document.activeElement) E.graphics.value = String(TW.quality.level);
+      for (const box of E.cameraChecks) if (box !== document.activeElement) box.checked = cfgWave.cinematic;
+    }
     function doPause() { if (demo) demo.phase = 'paused'; call('pause'); }
     function doResume() { if (demo) demo.phase = demo.prev || 'sailing'; call('resume'); focusGame(); }
     function doRestart() {
@@ -9311,8 +10985,19 @@ void main(){
       const wrap = el('div', 'twui-wmwrap');
       wrap.appendChild(wm);
       wrap.appendChild(el('div', 'twui-swash', '<svg viewBox="0 0 600 24" preserveAspectRatio="none" width="100%" height="100%" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true"><path pathLength="1" d="M3 13C34 4 62 21 104 12s78-9 124 0 96 11 150 1 104-9 158-2c22 3 44 3 50-4 4-6-5-9-9-4-4 6 6 13 17 8"/></svg>'));
+      wrap.appendChild(el('span', 'twui-edition', '2.0 — The Living Ocean'));
       inn.appendChild(wrap);
-      inn.appendChild(el('p', 'twui-premise', '<span>The Long Gale has put out every light in the Thrumming Isles.</span><span>You carry the last flame.</span>'));
+      E.premise = el('p', 'twui-premise');
+      inn.appendChild(E.premise);
+      const modes = el('div', 'twui-modes');
+      modes.setAttribute('role', 'group'); modes.setAttribute('aria-label', 'Voyage mode');
+      E.modes = {};
+      for (const mode in modeNames) {
+        E.modes[mode] = button('twui-btn', modeNames[mode], null, () => { call('selectMode', mode); syncMode(); });
+        modes.appendChild(E.modes[mode]);
+      }
+      inn.appendChild(modes);
+      syncMode();
       const row = el('div', 'twui-title-row');
       E.startBtn = button('twui-btn twui-btn--pri', IC.sail + 'Set sail', null, doStart);
       row.appendChild(E.startBtn);
@@ -9332,6 +11017,20 @@ void main(){
 
     function buildHud() {
       const hud = el('div', 'twui-hud');
+      E.tsunami = el('aside', 'twui-tsunami');
+      E.tsunami.hidden = true;
+      E.tsunamiHeading = el('strong'); E.tsunamiHeading.setAttribute('role', 'status');
+      const readings = el('dl');
+      E.waveInfo = ['Phase', 'Height', 'Front', 'Heading', 'Arrival', 'Threat', 'Hull', 'Survived'].map((name) => {
+        const cell = el('div'), value = el('dd');
+        cell.append(el('dt', '', name), value); readings.appendChild(cell);
+        return value;
+      });
+      E.sandboxButton = button('twui-btn', 'Sandbox controls', null, () => showSandbox(E.sandbox.hidden));
+      E.photoButton = button('twui-btn','Photo Mode',null,() => game().photoMode(true));
+      E.sandboxButton.setAttribute('aria-expanded', 'false');
+      E.sandboxButton.setAttribute('aria-controls', 'tw-tsunami-sandbox');
+      E.tsunami.append(E.tsunamiHeading, readings, E.sandboxButton, E.photoButton);
       // compass ribbon ---------------------------------------------------------
       const comp = el('div', 'twui-compass');
       const tape = el('div', 'twui-tape');
@@ -9499,7 +11198,9 @@ void main(){
       E.resumeBtn = button('twui-btn twui-btn--pri', 'Resume', null, doResume);
       stack.appendChild(E.resumeBtn);
       stack.appendChild(button('twui-btn', 'Restart voyage', null, () => { p.classList.add('twui-confirming'); try { E.keepBtn.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }));
+      stack.appendChild(button('twui-btn', 'Main menu', null, () => { call('toTitle'); syncMode(); }));
       main.appendChild(stack);
+      main.appendChild(cameraControls());
       main.appendChild(toggleRow());
       E.legendPause = el('div', 'twui-legend');
       main.appendChild(E.legendPause);
@@ -9761,6 +11462,23 @@ void main(){
       ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.setLineDash([]);
       ctx.drawImage(chart.stat, 0, 0);
       ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      if (S.tsunami.count) {
+        ctx.save(); ctx.beginPath(); ctx.rect(m, m, w, w); ctx.clip();
+        for (let i = 0; i < S.tsunami.count; i++) {
+          const p = S.tsunami.packets[i];
+          if (p.envelope < 0.04) continue;
+          ctx.beginPath();
+          for (let j = -24; j <= 24; j++) {
+            const a = j * 1.43 / 24, side = p.cross + a * p.span;
+            const lead = p.front + p.width * TW.tsunami.bend(a, p.seed);
+            const x = X(p.dx * lead + p.dz * side), y = X(p.dz * lead - p.dx * side);
+            if (j === -24) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.strokeStyle = rgba(C.ink, p.envelope * 0.83); ctx.lineWidth = Math.max(3, u * 0.7); ctx.stroke();
+          ctx.strokeStyle = rgba(C.ember, p.envelope); ctx.lineWidth = Math.max(1.5, u * 0.33); ctx.stroke();
+        }
+        ctx.restore();
+      }
       const bx = X(S.boat.x), by = X(S.boat.z);
       const wb = (W && W.beacons) || [];
       // dotted course to the current target
@@ -9980,7 +11698,7 @@ void main(){
       else if (prev === 'paused') focusGame();
       if (phase === 'ending') { if (!endActive) { endActive = true; endT = 0; endShown = false; } }
       else if (phase !== 'paused') { endActive = false; endShown = false; E.end.classList.remove('twui-on'); }
-      if (!playing) { toggleChart(false); resetTouch(); }
+      if (!playing) { toggleChart(false); resetTouch(); showSandbox(false); }
       else if (touchMode && E.stickRest && stick.id === null) E.stickRest();
       if (phase === 'title') resetRun();
       L.obj = undefined;
@@ -10059,6 +11777,7 @@ void main(){
       style.setAttribute('data-twui', ''); style.textContent = CSS;
       document.head.appendChild(style);
       root = el('div', 'twui-root');
+      E.cameraChecks = [];
       try { muted = localStorage.getItem('tidewright.muted') === '1'; } catch (e) { muted = false; }
       if (TW.audio && TW.audio.muted) muted = true;
       const pp = postParams();
@@ -10068,6 +11787,7 @@ void main(){
       root.appendChild(E.vig); root.appendChild(E.flash);
       root.appendChild(buildHud());
       buildTouch(root);
+      root.appendChild(E.tsunami);
       E.fade = el('div', 'twui-fade'); root.appendChild(E.fade);
       root.appendChild(E.banner);
       E.fadeTxt = el('div', 'twui-fadetxt'); E.fadeTxt.setAttribute('role', 'status'); root.appendChild(E.fadeTxt);
@@ -10075,6 +11795,8 @@ void main(){
       root.appendChild(buildChart());
       root.appendChild(buildEnding());
       root.appendChild(buildPause());
+      root.appendChild(buildSandbox());
+      root.appendChild(buildPhoto());
       host.appendChild(root);
       built = true;
 
@@ -10117,6 +11839,9 @@ void main(){
         firstGesture();
         if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
         const code = ev.code, a = document.activeElement, onBtn = !!(a && root.contains(a) && a.tagName === 'BUTTON');
+        if (code === 'Escape' && TW.state.photo) { game().photoMode(false); focusGame(); ev.stopPropagation(); ev.preventDefault(); return; }
+        if (code === 'Escape' && !E.sandbox.hidden) { showSandbox(false); ev.stopPropagation(); ev.preventDefault(); return; }
+        if (a && root.contains(a) && a.matches('input, select, textarea')) return;
         if (touchMode && !TW.isTouch && /^(Key[WASD]|Arrow)/.test(code)) setTouchMode(false);
         if (code === 'KeyM') { if (!ev.repeat) { setMuted(!muted); click(); } return; }
         if (code === 'KeyC') { if (!ev.repeat) { toggleChart(); click(); } return; }
@@ -10141,6 +11866,7 @@ void main(){
       if (phase !== lastPhase) setPhase(phase);
       const g = game(), hud = (g && g.hud) || null;
       const playing = phase === 'sailing' || phase === 'free';
+      updateWaveHud(S, playing);
       if (phase !== 'title') updateHud(hud, S, phase, dt);
       updateOverlays(hud, dt, playing || phase === 'paused');
       if (phase !== 'title') updateQueues(dt);
@@ -10173,7 +11899,14 @@ void main(){
     const TW = window.TW;
     const S = TW.state;
     TW.stats = { fps: 0, frameMs: 0, scale: 1, frames: 0, errors: 0, renderer: '', stubbed: TW.stubbed || [] };
-    TW.quality = { level: 1, scale: 1, auto: true, dprCap: 2 }; // level: 0 low, 1 medium, 2 high (modules may read it)
+    TW.quality = { level: 1, scale: 1, auto: true, dprCap: 2 };
+    TW.setQuality = (level) => {
+      level = TW.clamp(level | 0, 0, 3);
+      if (level === TW.quality.level) return true;
+      if (!TW.ocean.setShaderQuality(level)) return false;
+      TW.quality.level = level;
+      return true;
+    };
 
     const errCount = Object.create(null);
     let lost = false;
@@ -10188,9 +11921,48 @@ void main(){
     }
     TW.safe = safe;
 
-    const RENDER = ['sky', 'world', 'boat', 'ocean', 'fx'];
+    const RENDER = ['sky', 'world', 'boat', 'ocean', 'breaking', 'fx'];
     const UPDATE = ['game', 'world', 'ocean', 'sky', 'boat', 'fx', 'audio', 'ui'];
     const INIT = ['post', 'sky', 'world', 'ocean', 'boat', 'fx', 'audio', 'game', 'ui'];
+
+    function profileFrames(gl) {
+      const ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+      const samples = new Float32Array(120);
+      const gpu = Object.create(null);
+      const slots = ext ? ['foam','ocean','breaking','fx','post'].map(name => ({ name, query:gl.createQuery(), pending:false })) : [];
+      let frame = 0, count = 0, cursor = 0, active = null, selected = null;
+      const result = TW.stats.profile = { count:0, medianMs:0, p95Ms:0, width:0, height:0, gpu };
+      return {
+        sample(dt) {
+          if (++frame > 22 && dt > 0 && document.visibilityState === 'visible') {
+            samples[cursor++%samples.length]=dt*1000; count=Math.min(samples.length,count+1);
+          }
+          if (frame%15 === 0 && count > 4) {
+            const sorted=samples.slice(0,count).sort();
+            result.count=count; result.medianMs=sorted[Math.floor(count*0.50)];
+            result.p95Ms=sorted[Math.min(count-1,Math.ceil(count*0.95)-1)];
+            result.width=TW.env.sceneW; result.height=TW.env.sceneH;
+          }
+          if (!ext) return;
+          const disjoint=gl.getParameter(ext.GPU_DISJOINT_EXT);
+          for (const slot of slots) if (slot.pending && gl.getQueryParameter(slot.query,gl.QUERY_RESULT_AVAILABLE)) {
+            if (!disjoint) {
+              const measured=gl.getQueryParameter(slot.query,gl.QUERY_RESULT)/1e6;
+              gpu[slot.name]=gpu[slot.name] === undefined ? measured : TW.lerp(gpu[slot.name],measured,0.19);
+            }
+            slot.pending=false;
+          }
+          selected=disjoint ? null : slots[frame%slots.length];
+        },
+        begin(name) {
+          if (!selected || selected.pending || selected.name !== name) return;
+          active=selected; gl.beginQuery(ext.TIME_ELAPSED_EXT,active.query);
+        },
+        end() {
+          if (active) { gl.endQuery(ext.TIME_ELAPSED_EXT); active.pending=true; active=null; }
+        },
+      };
+    }
 
     function boot() {
       const root = document.getElementById('tw-root');
@@ -10204,18 +11976,31 @@ void main(){
         if (loading) loading.hidden = true;
         return;
       }
+      let pendingPhoto = null;
       canvas.addEventListener('webglcontextlost', (e) => {
         e.preventDefault(); lost = true;
+        if (pendingPhoto) { pendingPhoto.done(null); pendingPhoto = null; }
         safe('game.pause', TW.game && TW.game.pause && TW.game.pause.bind(TW.game));
         const m = document.getElementById('tw-nogl');
-        if (m) { m.textContent = 'The sea went dark: the browser reclaimed the graphics context. Reopen the page to sail again.'; m.style.background = 'var(--tw-ink)'; m.style.zIndex = '60'; m.hidden = false; }
+        if (m) {
+          const notice = document.createElement('p'), retry = document.createElement('button');
+          notice.textContent = 'The browser lost the graphics context. Reload to return to the title screen.';
+          retry.textContent = 'Reload Tidewright';
+          retry.onclick = () => { const url=new URL(location.href); url.searchParams.delete('autostart'); location.replace(url.href); };
+          m.replaceChildren(notice,retry); m.style.background = 'var(--tw-ink)'; m.style.zIndex = '60'; m.hidden = false;
+        }
+      });
+      TW.exportPhoto = (scale = 1) => new Promise((done) => {
+        if (!S.photo || lost || pendingPhoto) { done(null); return; }
+        pendingPhoto = { scale:TW.clamp(scale,1,2),done };
       });
       const dbg = gl.getExtension('WEBGL_debug_renderer_info');
       TW.stats.renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : 'unknown';
       const software = /swiftshader|llvmpipe|software/i.test(TW.stats.renderer);
+      const profiler = TW.q.has('perf') ? profileFrames(gl) : null;
       const coarse = (window.matchMedia && matchMedia('(pointer: coarse)').matches) || /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
       TW.isTouch = coarse;
-      TW.quality.level = TW.qf('q', coarse ? 0 : 1) | 0;
+      TW.quality.level = TW.clamp(TW.qf('q', coarse ? 0 : 1) | 0, 0, 3);
       TW.quality.dprCap = coarse ? 1.5 : 2;
       if (TW.q.has('scale')) { TW.quality.scale = TW.qf('scale', 1); TW.quality.auto = false; }
       else if (software) { TW.quality.scale = 1; TW.quality.auto = false; }
@@ -10254,7 +12039,14 @@ void main(){
       }
 
       // #probe in the page address: mute, and show a small readout (fps, resolution scale, quality tier, GPU) for checking real devices
-      let probe = null;
+      let probe = null, waveProbe = null;
+      if (TW.qf('tsunamidebug', 0) === 1) {
+        waveProbe = document.createElement('output');
+        waveProbe.id = 'tw-tsunami-debug';
+        waveProbe.style.cssText = 'position:absolute;right:8px;bottom:12%;z-index:70;pointer-events:none;padding:7px 10px;background:#0a141deb;color:#ffdeae;font:12px/1.45 monospace;white-space:pre';
+        waveProbe.setAttribute('aria-label', 'Tsunami diagnostics');
+        root.appendChild(waveProbe);
+      }
       if (/probe/i.test(String(location.hash || ''))) {
         probe = document.createElement('div');
         probe.style.cssText = 'position:absolute;left:50%;bottom:calc(8px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:70;pointer-events:none;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;color:#e9efe6;background:rgba(10,17,24,.72);padding:6px 10px;border-radius:4px;white-space:pre;text-align:center;max-width:94%;overflow:hidden';
@@ -10269,18 +12061,29 @@ void main(){
         if (lost) { last = now; return; }
         let rdt = (now - last) / 1000; last = now;
         if (!(rdt > 0)) rdt = 1 / 60;
-        const dt = fixdt > 0 ? fixdt : Math.min(rdt, 0.05);
+        if (profiler) profiler.sample(rdt);
+        const speed = S.tsunami.mode === 'sandbox' && S.phase !== 'title' ? TW.tsunami.settings.slow : 1;
+        const dt = (fixdt > 0 ? Math.min(fixdt, 0.1) : Math.min(rdt, 0.05)) * speed;
         resize();
+        const capture = pendingPhoto;
+        if (capture && S.photo && capture.scale > 1) {
+          const multiplier = Math.min(capture.scale, TW.caps.maxTex / Math.max(cw,ch), Math.sqrt(4.8e6/(cw*ch)));
+          if (multiplier > 1.02) {
+            canvas.width = Math.floor(cw*multiplier); canvas.height = Math.floor(ch*multiplier);
+            TW.post.resize(canvas.width,canvas.height,1);
+          }
+        }
         S.dt = dt; S.frame++;
         if (S.phase !== 'paused') S.time += dt;
-        if (TW.q.has('time')) S.time = TW.qf('time', 0) + (TW.q.has('freeze') ? 0 : S.frame * 0.0001);
+        if (!S.photo && TW.q.has('time')) S.time = TW.qf('time', 0) + (TW.q.has('freeze') ? 0 : S.frame * 0.0001);
 
         for (let i = 0; i < UPDATE.length; i++) { const m = TW[UPDATE[i]]; if (m && m.update) safe(UPDATE[i] + '.update', m.update.bind(m), dt); }
         debugOverrides();
+        if (TW.q.has('cam')) safe('game.waterView', () => TW.game.updateWaterView(dt,true));
         // Warm-up: for the first two frames (still behind the loading veil) force every effect on once, so drivers that
         // compile shaders lazily do it now and not at the first lightning bolt, the first lit beacon or the dawn.
         let warm = null;
-        if (TW.stats.frames < 2 && !TW.q.has('nowarm')) {
+        if (TW.stats.frames < 2 && !TW.q.has('nowarm') && S.tsunami.mode === 'classic') {
           warm = { flash: S.flash, dawn: S.dawn, rain: S.rain, vortex: S.vortexStrength, lit: S.beacons.map((b) => b.lit), prog: S.beacons.map((b) => b.progress) };
           S.flash = 1; S.dawn = 0.5; S.rain = 1; S.vortexStrength = 1;
           S.beacons.forEach((b) => { b.lit = 1; b.progress = 0.5; });
@@ -10288,18 +12091,35 @@ void main(){
           if (TW.stats.frames === 0) safe('fx.emit', () => TW.fx.emit && TW.fx.emit('spray', S.cam.target[0], -40, S.cam.target[2])   /* under the sea: compiled, never seen */);
         }
         safe('env.update', TW.env.update);
+        if (profiler) profiler.begin('foam');
+        safe('foam.step', TW.foam.step, dt);
+        if (profiler) profiler.end();
 
         safe('post.begin', TW.post.begin.bind(TW.post));
         for (let i = 0; i < RENDER.length; i++) {
-          const m = TW[RENDER[i]];
+          const id = RENDER[i], debug = TW.waterDebug.mode, modes = TW.waterDebug.modes;
+          if (id === 'breaking' && debug && debug !== modes.crest && debug !== modes.depth &&
+              debug !== modes.underwater && debug !== modes.painterly) continue;
+          if (id === 'fx' && debug && debug !== modes.spray && debug !== modes.underwater && debug !== modes.painterly) continue;
+          const m = TW[id];
+          if (profiler) profiler.begin(id);
           if (m && m.draw) safe(RENDER[i] + '.draw', m.draw.bind(m));
+          if (profiler) profiler.end();
           // beacon beams / flares are additive and must composite over the sea
-          if (RENDER[i] === 'ocean' && TW.world.drawGlows) safe('world.drawGlows', TW.world.drawGlows.bind(TW.world));
+          if (id === 'ocean' && (!debug || debug === modes.underwater || debug === modes.painterly) && TW.world.drawGlows) safe('world.drawGlows', TW.world.drawGlows.bind(TW.world));
           // restore the agreed default GL state between modules
           gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true); gl.disable(gl.BLEND); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.colorMask(true, true, true, true); gl.blendEquation(gl.FUNC_ADD); gl.activeTexture(gl.TEXTURE0);
           if (TW.post.scene) TW.post.scene.bind();
         }
+        if (profiler) profiler.begin('post');
         safe('post.end', TW.post.end.bind(TW.post));
+        if (profiler) profiler.end();
+        if (capture) {
+          pendingPhoto = null;
+          if (S.photo) canvas.toBlob(capture.done,'image/png');
+          else capture.done(null);
+          if (canvas.width !== cw || canvas.height !== ch) lastScale = -1;
+        }
         if (warm) {
           S.flash = warm.flash; S.dawn = warm.dawn; S.rain = warm.rain; S.vortexStrength = warm.vortex;
           S.beacons.forEach((b, i) => { b.lit = warm.lit[i]; b.progress = warm.prog[i]; });
@@ -10307,6 +12127,14 @@ void main(){
 
         // ---- stats + dynamic resolution ----
         TW.stats.frames++;
+        if (waveProbe) {
+          const s = S.tsunami, b = S.boat;
+          const water = TW.env.seaHeight(b.x, b.z);
+          waveProbe.textContent = `seed ${TW.seed} · ${TW.tsunami.stages[s.stage]} · ${s.elapsed.toFixed(1)} s
+packets ${s.count} · passed ${s.survived} · load ${s.load.toFixed(2)}
+sea ${water.toFixed(2)} m · hull clearance ${(b.y-water).toFixed(2)} m
+pitch ${(b.pitch*180/Math.PI).toFixed(1)}° · roll ${(b.roll*180/Math.PI).toFixed(1)}°`;
+        }
         if (TW.stats.frames === 3 && loading) { loading.classList.add('tw-done'); setTimeout(() => { loading.hidden = true; }, 1000); }
         if (rdt > 0.25) { acc = 0; accN = 0; slow = 0; } else { acc += rdt; accN++; }   // hidden tab / one-off compile hitch: not a sample
         if (accN >= 20) {
@@ -10325,7 +12153,7 @@ void main(){
               if (capRef) capRef.n++;
               cap = Math.max(floorScale, TW.quality.scale - 0.05); capHold = 180; TW.quality.scale = Math.max(floorScale, TW.quality.scale - 0.1); slow = 0;
             }
-            else if (slow >= 2 && TW.quality.level > 0) { TW.quality.level = 0; if (TW.ocean && TW.ocean.setShaderQuality) TW.ocean.setShaderQuality(0); slow = 0; cap = 1; capHold = 180; }   // at the floor and still slow: phone-grade post + ocean
+            else if (slow >= 2 && TW.quality.level > 0 && !TW.quality.manualLevel) { TW.setQuality(0); slow = 0; cap = 1; capHold = 180; }   // at the floor and still slow: phone-grade post + ocean
             else if (slow >= 2 && ms > 36.5 && (TW.quality.canvasK || 1) > 0.75) { TW.quality.canvasK = (TW.quality.canvasK || 1) - 0.14; slow = 0; }   // last resort: a smaller canvas (the composite pass is per canvas pixel)
             else if (fast >= 6 && TW.quality.scale < Math.min(1, cap)) { TW.quality.scale = Math.min(1, cap, TW.quality.scale + 0.05); fast = 0; }
             else if (fast >= 6 && cap < 1 && --capHold <= 0) { cap = Math.min(1, cap + 0.05); capHold = 180; }   // probe above the last known-bad scale only about once a minute
